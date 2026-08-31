@@ -565,6 +565,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	zp->z_name_cache[0] = 0;
 	zp->z_finder_parentid = 0;
 	zp->z_finder_hardlink = FALSE;
+	zp->z_skip_truncate_undo_decmpfs = B_FALSE;
 
 	taskq_init_ent(&zp->z_attach_taskq);
 
@@ -599,6 +600,16 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 		kmem_cache_free(znode_cache, zp);
 		return (NULL);
 	}
+
+	/*
+	 * Cache the xattr parent id. Cleared unconditionally first: the
+	 * kmem_cache constructor runs only when a buffer is constructed,
+	 * not on every kmem_cache_alloc(), so a recycled znode would
+	 * otherwise inherit the previous occupant's value.
+	 */
+	zp->z_xattr_parent = 0;
+	if (zp->z_pflags & ZFS_XATTR)
+		zp->z_xattr_parent = parent;
 
 	zp->z_projid = projid;
 	zp->z_mode = mode;
