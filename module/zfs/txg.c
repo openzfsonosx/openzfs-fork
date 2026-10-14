@@ -549,16 +549,15 @@ txg_sync_thread(void *arg)
 		 * harder to detect if another host is changing it when
 		 * resuming after a MMP suspend.
 		 *
-		 * Once the timeout has expired, or with a txg_wait_synced()
-		 * caller waiting, the loop above does not sleep, so wait
-		 * here instead of spinning until the pool resumes. Waiters
-		 * (e.g. zpool clear) signal tx_sync_more_cv.
+		 * Sleep before going round again.  Whatever ended the wait
+		 * above (an expired timer, a txg_wait_synced() caller, an
+		 * active scan) is still true while the pool is suspended, so
+		 * a bare "continue" would spin here holding tx_sync_lock.
+		 * Nothing signals us on resume, so poll once a second.  A
+		 * thread asked to exit goes on, to exit below.
 		 */
-		if (spa_suspended(spa)) {
-			txg_thread_wait(tx, &cpr, &tx->tx_sync_more_cv,
-			    timeout);
-			start = ddi_get_lbolt();
-			delta = 0;
+		if (spa_suspended(spa) && !tx->tx_exiting) {
+			txg_thread_wait(tx, &cpr, &tx->tx_sync_more_cv, hz);
 			continue;
 		}
 
