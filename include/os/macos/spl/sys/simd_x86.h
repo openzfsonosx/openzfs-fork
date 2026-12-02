@@ -17,8 +17,8 @@
  * USER API:
  *
  * Kernel fpu methods:
- * 	kfpu_begin()
- * 	kfpu_end()
+ * 	kfpu_begin(kfpu_ctx_t *)
+ * 	kfpu_end(kfpu_ctx_t *)
  *
  * SIMD support:
  *
@@ -63,8 +63,8 @@
 #define	kfpu_init()		(0)
 #define	kfpu_fini()		do {} while (0)
 
-#define	kfpu_begin()  ((void)0)
-#define	kfpu_end()    ((void)0)
+#define	kfpu_begin(ctx)	((void) (ctx))
+#define	kfpu_end(ctx)	((void) (ctx))
 #define	kfpu_allowed()		1
 
 

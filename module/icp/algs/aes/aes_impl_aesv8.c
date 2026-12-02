@@ -68,12 +68,14 @@ typedef struct aes_key_st {
 static void
 aes_aesv8_generate(aes_key_t *key, const uint32_t *keyarr32, int keybits)
 {
-	kfpu_begin();
+	kfpu_ctx_t kctx;
+
+	kfpu_begin(&kctx);
 	key->nr = aes_v8_set_encrypt_key(keyarr32, keybits,
 	    &(key->encr_ks.ks32[0]));
 	key->nr = aes_v8_set_decrypt_key(keyarr32, keybits,
 	    &(key->decr_ks.ks32[0]));
-	kfpu_end();
+	kfpu_end(&kctx);
 }
 
 /*
@@ -94,27 +96,33 @@ static void
 aes_aesv8_encrypt(const uint32_t rk[], int Nr, const uint32_t pt[4],
     uint32_t ct[4])
 {
-	kfpu_begin();
+	kfpu_ctx_t kctx;
+
+	kfpu_begin(&kctx);
 	aes_v8_encrypt(pt, ct, rk, Nr);
-	kfpu_end();
+	kfpu_end(&kctx);
 }
 
 static void
 aes_aesv8_ctr32(const uint8_t *in, uint8_t *out, size_t blocks,
     const uint32_t rk[], int Nr, const uint8_t counter[16])
 {
-	kfpu_begin();
+	kfpu_ctx_t kctx;
+
+	kfpu_begin(&kctx);
 	aes_v8_ctr32_encrypt_blocks_zfs(in, out, blocks, rk, Nr, counter);
-	kfpu_end();
+	kfpu_end(&kctx);
 }
 
 static void
 aes_aesv8_cbc(const uint8_t *in, uint8_t *out, size_t length,
     const uint32_t rk[], uint8_t iv[16], int Nr)
 {
-	kfpu_begin();
+	kfpu_ctx_t kctx;
+
+	kfpu_begin(&kctx);
 	aes_v8_cbc_encrypt_zfs(in, out, length, rk, iv, Nr);
-	kfpu_end();
+	kfpu_end(&kctx);
 }
 
 /*
@@ -135,9 +143,11 @@ static void
 aes_aesv8_decrypt(const uint32_t rk[], int Nr, const uint32_t ct[4],
     uint32_t pt[4])
 {
-	kfpu_begin();
+	kfpu_ctx_t kctx;
+
+	kfpu_begin(&kctx);
 	aes_v8_decrypt(ct, pt, rk, Nr);
-	kfpu_end();
+	kfpu_end(&kctx);
 }
 
 static boolean_t
