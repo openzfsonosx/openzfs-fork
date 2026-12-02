@@ -22,11 +22,14 @@ bin_PROGRAMS += noinst_zfs.fs
 
 dist_noinst_DATA += $(INFO_PLIST) $(INFOPLIST_STRINGS) $(PKGINFO)
 
+# zfs_util links the shared libzfs, so ./zfs_util is libtool's wrapper
+# script; the bundle needs the real binary from .libs.
 noinst_zfs.fs$(EXEEXT): zfs_util
 	mkdir -p zfs.fs/Contents/Resources/English.lproj
 	cp -f $(PKGINFO) zfs.fs/Contents/
 	cp -f $(INFO_PLIST) zfs.fs/Contents/
-	cp -f zfs_util zfs.fs/Contents/Resources/
+	test -x .libs/zfs_util && cp -f .libs/zfs_util zfs.fs/Contents/Resources/ \
+		|| cp -f zfs_util zfs.fs/Contents/Resources/
 	cp -f $(INFOPLIST_STRINGS) zfs.fs/Contents/Resources/English.lproj/
 	/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(ZFS_META_VERSION)" zfs.fs/Contents/Info.plist
 	/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(ZFS_META_VERSION)" zfs.fs/Contents/Info.plist
