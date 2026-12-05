@@ -196,7 +196,7 @@ spl_assert(const char *buf, const char *file, const char *func, int line)
 		    spl_panic(__FILE__, __FUNCTION__, __LINE__,		\
 		    "VERIFY3B(" #LEFT " "  #OP " "  #RIGHT ") "		\
 		    "failed (%d " #OP " %d) " STR "\n",			\
-		    _verify3_left, _verify3_right),			\
+		    _verify3_left, _verify3_right,			\
 		    __VA_ARGS__);					\
 	} while (0)
 
