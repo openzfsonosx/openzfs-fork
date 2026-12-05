@@ -284,8 +284,11 @@ arc_reclaim_thread(void *unused)
 					growtime = curtime + MSEC2NSEC(500);
 					grow_pass = 0;
 				} else {
-					// check for 500ms not being enough
-					ASSERT3U(growtime, >, curtime);
+					/*
+					 * growtime may be in the past: the
+					 * thread can be late under memory
+					 * pressure, or have slept longer.
+					 */
 					if (growtime <= curtime)
 						growtime = curtime +
 						    MSEC2NSEC(500);
