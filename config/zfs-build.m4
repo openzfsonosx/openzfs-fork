@@ -91,6 +91,41 @@ AC_DEFUN([ZFS_AC_DEBUG], [
 	AC_MSG_RESULT([$enable_debug])
 ])
 
+dnl #
+dnl # macOS: with --enable-assert-panic a failed ASSERT in the kernel
+dnl # module panics (as VERIFY does) instead of only logging the failure.
+dnl # It needs --enable-debug, since otherwise ASSERTs are compiled out.
+dnl # Must follow ZFS_AC_DEBUG, which sets WITH_DEBUG.
+dnl #
+AC_DEFUN([ZFS_AC_ASSERT_PANIC], [
+	AC_MSG_CHECKING([whether kernel ASSERT failures will panic])
+	AC_ARG_ENABLE([assert-panic],
+		[AS_HELP_STRING([--enable-assert-panic],
+		[Panic on failed ASSERT in the macOS kernel module
+		(needs --enable-debug) @<:@default=no@:>@])],
+		[],
+		[enable_assert_panic=no])
+
+	AS_CASE(["x$enable_assert_panic"],
+		["xyes"],
+		[],
+		["xno"],
+		[],
+		[AC_MSG_ERROR([Unknown option $enable_assert_panic])])
+
+	AS_IF([test "x$enable_assert_panic" = xyes &&
+	    test "x$WITH_DEBUG" != xtrue], [
+		AC_MSG_RESULT([no])
+		AC_MSG_WARN([--enable-assert-panic needs --enable-debug])
+	], [test "x$enable_assert_panic" = xyes], [
+		AS_VAR_APPEND([KERNEL_DEBUG_CPPFLAGS],
+		    [" -DMACOS_ASSERT_SHOULD_PANIC"])
+		AC_MSG_RESULT([yes])
+	], [
+		AC_MSG_RESULT([no])
+	])
+])
+
 AC_DEFUN([ZFS_AC_DEBUGINFO_ENABLE], [
 	DEBUG_CFLAGS="$DEBUG_CFLAGS -g -fno-inline $NO_IPA_SRA"
 

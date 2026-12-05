@@ -50,7 +50,9 @@ extern "C" {
 
 extern SInt32 zfs_active_fs_count;
 
-#ifdef DEBUG
+#if defined(DEBUG) && defined(MACOS_ASSERT_SHOULD_PANIC)
+#define	ZFS_DEBUG_STR	" (DEBUG mode, assert-panic)"
+#elif defined(DEBUG)
 #define	ZFS_DEBUG_STR	" (DEBUG mode)"
 #else
 #define	ZFS_DEBUG_STR	""
