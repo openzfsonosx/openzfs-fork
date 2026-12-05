@@ -161,6 +161,7 @@ function kstat_dataset
 #
 #    _kstat_freebsd <scope> <object> <stat> <want_group>
 #    _kstat_linux <scope> <object> <stat> <want_group>
+#    _kstat_macos <scope> <object> <stat> <want_group>
 #
 # - scope: one of 'global', 'pool', 'dataset'. The "kind" of object the kstat
 #          is attached to.
@@ -191,6 +192,7 @@ function kstat_dataset
 #
 #   _resolve_dsname_freebsd <pool> <dsname>
 #   _resolve_dsname_linux <pool> <dsname>
+#   _resolve_dsname_macos <pool> <dsname>
 #
 # - pool: pool name. always the first part of the dataset name
 # - dsname: dataset name, in the standard <pool>/<some>/<dataset> format.
@@ -462,6 +464,135 @@ function _resolve_dsname_linux
 }
 
 ####################
+# macOS
+
+#
+# All kstats are accessed through sysctl, in a tree much like FreeBSD's. As
+# there, we always get the name and value, and look at the first line to
+# understand if we got a group or a single stat. The differences are:
+#
+# - Pool and dataset kstats are under kstat.zfs/<pool>, not kstat.zfs.<pool>,
+#   except "multihost", "txgs" and "reads", which are under kstat.zfs.<pool>
+#   as on FreeBSD.
+#
+# - A RAW kstat (eg dbgmsg, or a pool's state) is a node with two leaves:
+#   one with the same name as the node, holding the contents, and "verbose".
+#   The contents are only produced while verbose is set, so we set it for the
+#   read and restore it afterwards. This needs root, as the tests run.
+#
+
+#
+# _kstat_macos <scope> <object> <stat> <want_group>
+#
+function _kstat_macos
+{
+	typeset scope=$1
+	typeset obj=$2
+	typeset stat=$3
+	typeset -i want_group=$4
+
+	typeset oid=""
+	case "$scope" in
+	global)
+		oid="kstat.zfs.misc.$stat"
+		;;
+	pool)
+		case "$stat" in
+		multihost|txgs|reads)
+		    oid="kstat.zfs.$obj.$stat"
+		    ;;
+		*)
+		    oid="kstat.zfs/$obj.misc.$stat"
+		    ;;
+		esac
+		;;
+	dataset)
+		typeset pool=""
+		typeset -i objsetid=0
+		_split_pool_objsetid $obj pool objsetid
+		oid=$(printf 'kstat.zfs/%s.dataset.objset-0x%x.%s' \
+		    "$pool" $objsetid "$stat")
+		;;
+	esac
+
+	typeset out=$(sysctl -e "$oid" 2>/dev/null)
+	if [[ -z "$out" ]] ; then
+		log_fail "kstat: no such kstat: $oid"
+	fi
+
+	# A RAW kstat looks like a group, but is a single stat. Read its
+	# contents leaf instead, with verbose set.
+	typeset raw="$oid.${oid##*.}"
+	typeset verbose=""
+	if [[ "$out" == "$raw="* ]] ; then
+		verbose=$(sysctl -n "$oid.verbose" 2>/dev/null)
+	fi
+	if [[ -n "$verbose" ]] ; then
+		if [[ $want_group == 1 ]] ; then
+			log_fail "kstat: not a group kstat: $oid"
+		fi
+		sysctl "$oid.verbose=1" >/dev/null || \
+		    log_fail "kstat: can't set $oid.verbose"
+		out=$(sysctl -e "$raw" 2>/dev/null)
+		sysctl "$oid.verbose=$verbose" >/dev/null
+		oid=$raw
+	fi
+
+	# Command substitution has dropped the trailing newlines that sysctl
+	# and multi-line values end with. RAW kstats with headers start them
+	# on a new line after the '=', which we drop too.
+	if [[ $want_group == 0 ]] ; then
+		if [[ "$out" != "$oid="* ]] ; then
+			log_fail "kstat: can't get value for group kstat: $oid"
+		fi
+		out="${out#"$oid="}"
+		print -r -- "${out#$'\n'}"
+	else
+		if [[ "$out" == "$oid="* ]] ; then
+			log_fail "kstat: not a group kstat: $oid"
+		fi
+		print -r -- "$out" | awk -v prefix="$oid." '
+			index($0, prefix) == 1 {
+			    $0 = substr($0, length(prefix) + 1)
+			    sub("=", " ")
+			}
+			{ print }
+		'
+	fi
+}
+
+#
+#   _resolve_dsname_macos <pool> <dsname>
+#
+function _resolve_dsname_macos
+{
+	# we're searching for:
+	#
+	#   kstat.zfs/shed.dataset.objset-0x8087.dataset_name=shed/poudriere
+	#
+	# Pool and dataset names may contain '.', so we match the prefix and
+	# the name as strings, take the hex objsetid between them, and convert
+	# it in the shell.
+	typeset pool=$1
+	typeset dsname=$2
+	typeset hex=$(sysctl -e "kstat.zfs/$pool.dataset" 2>/dev/null | \
+	    awk -v prefix="kstat.zfs/$pool.dataset.objset-0x" \
+	    -v dsname="$dsname" '
+		index($0, prefix) == 1 {
+		    s = substr($0, length(prefix) + 1)
+		    n = index(s, ".dataset_name=")
+		    if (n > 0 && substr(s, n + 14) == dsname) {
+			print substr(s, 1, n - 1)
+			exit
+		    }
+		}
+	    ')
+	if [[ -n "$hex" ]] ; then
+		printf '%d\n' "0x$hex"
+	fi
+}
+
+####################
 
 #
 # _split_pool_objsetid <obj> <*pool> <*objsetid>
@@ -505,6 +636,9 @@ if is_freebsd ; then
 elif is_linux ; then
 	_kstat_os='_kstat_linux'
 	_resolve_dsname_os='_resolve_dsname_linux'
+elif is_macos ; then
+	_kstat_os='_kstat_macos'
+	_resolve_dsname_os='_resolve_dsname_macos'
 else
 	_kstat_os='_kstat_unknown_platform_implement_me'
 	_resolve_dsname_os='_resolve_dsname_unknown_platform_implement_me'
