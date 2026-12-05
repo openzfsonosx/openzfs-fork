@@ -261,6 +261,35 @@ extern arc_state_t ARC_l2c_only;
 
 /* arc.c */
 
+/*
+ * Writing 0 to zfs_arc_min or zfs_arc_max means "not tuned", but
+ * arc_tuning_update() ignores a 0, so the limit set by an earlier nonzero
+ * value would stay in force until the next boot while the sysctl reads 0.
+ * Put each untuned limit back to what arc_set_limits() chose at arc_init().
+ */
+static void
+arc_restore_untuned_limits(void)
+{
+	const uint64_t allmem = arc_all_memory();
+	const uint64_t def_min = MAX(allmem / 32, 2ULL << SPA_MAXBLOCKSHIFT);
+
+	if (arc_c_max == 0)
+		return;
+
+	if (zfs_arc_max == 0)
+		arc_c_max = arc_default_max(def_min, allmem);
+
+	if (zfs_arc_min == 0) {
+		arc_c_min = def_min;
+		if (arc_c_min >= arc_c_max) {
+			arc_c_min = MAX(arc_c_max / 2,
+			    2ULL << SPA_MAXBLOCKSHIFT);
+		}
+	}
+
+	arc_c = MAX(MIN(arc_c, arc_c_max), arc_c_min);
+}
+
 int
 param_set_arc_max(ZFS_MODULE_PARAM_ARGS)
 {
@@ -277,6 +306,8 @@ param_set_arc_max(ZFS_MODULE_PARAM_ARGS)
 		return (SET_ERROR(EINVAL));
 
 	zfs_arc_max = val;
+	if (val == 0)
+		arc_restore_untuned_limits();
 	arc_tuning_update(B_TRUE);
 
 	/* Update the sysctl to the tuned value */
@@ -301,6 +332,8 @@ param_set_arc_min(ZFS_MODULE_PARAM_ARGS)
 		return (SET_ERROR(EINVAL));
 
 	zfs_arc_min = val;
+	if (val == 0)
+		arc_restore_untuned_limits();
 	arc_tuning_update(B_TRUE);
 
 	/* Update the sysctl to the tuned value */
