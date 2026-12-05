@@ -39,7 +39,7 @@ static int build_usage_string(char *dname, const char *by, const char *data,
     char **msg,
 int *found, int *errp);
 void dm_get_usage_string(const char *what, const char *how,
-    char **usage_string);
+    const char **usage_string);
 
 
 void
@@ -212,7 +212,8 @@ dm_get_slice_stats(char *slice, nvlist_t **dev_stats, int *errp)
 }
 
 void
-dm_get_usage_string(const char *what, const char *how, char **usage_string)
+dm_get_usage_string(const char *what, const char *how,
+    const char **usage_string)
 {
 	if (usage_string == NULL || what == NULL) {
 		return;
@@ -289,7 +290,7 @@ build_usage_string(char *dname, const char *by, const char *data, char **msg,
 {
 	int	len0;
 	int	len1;
-	char	*use;
+	const char	*use;
 	char	*p;
 
 	*errp = 0;
