@@ -227,8 +227,12 @@ retry:
 				}
 				rw_enter(&zv->zv_suspend_lock, RW_READER);
 				mutex_enter(&zv->zv_state_lock);
-				/* check to see if zv_suspend_lock is needed */
-				if (zv->zv_open_count != 0) {
+				/*
+				 * Check to see if zv_suspend_lock is needed.
+				 * A caller that asked for it (close) keeps
+				 * it: the count is still 1 at a last close.
+				 */
+				if (!takesuspend && zv->zv_open_count != 0) {
 					rw_exit(&zv->zv_suspend_lock);
 					ret &= ~ZVOL_LOCK_SUSPEND;
 				}
