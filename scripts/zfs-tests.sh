@@ -910,7 +910,12 @@ if [ -z "${DISKS}" ]; then
 				DISKS="$DISKS $MDDEVICE"
 				LOOPBACKS="$LOOPBACKS $MDDEVICE"
 			elif [ "$UNAME" = "Darwin" ] ; then
-				MDDEVICE=$(sudo "${LOSETUP}" attach -imagekey diskimage-class=CRawDiskImage -nomount "${TEST_FILE}")
+				# hdiutil pads its output with spaces and tabs;
+				# keep only the device path.
+				MDDEVICE=$(sudo "${LOSETUP}" attach \
+				    -imagekey diskimage-class=CRawDiskImage \
+				    -nomount "${TEST_FILE}" | \
+				    awk 'NR == 1 { print $1 }')
 				if [ -z "$MDDEVICE" ] ; then
 					fail "Failed: ${TEST_FILE} -> loopback"
 				fi
