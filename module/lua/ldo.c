@@ -44,6 +44,11 @@ static intptr_t stack_remaining(void) {
   local = (intptr_t)&local - (intptr_t)curthread->td_kstack;
   return local;
 }
+#elif defined (_KERNEL) && defined(__APPLE__)
+#include <libkern/OSDebug.h>
+static intptr_t stack_remaining(void) {
+  return (intptr_t)OSKernelStackRemaining();
+}
 #else
 static intptr_t stack_remaining(void) {
   return INTPTR_MAX;
