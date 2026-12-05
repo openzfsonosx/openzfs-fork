@@ -563,7 +563,13 @@ zfs_unlinked_drain(zfsvfs_t *zfsvfs)
 void
 zfs_unlinked_drain_stop_wait(zfsvfs_t *zfsvfs)
 {
-	ASSERT3B(zfsvfs->z_unmounted, ==, B_FALSE);
+	/*
+	 * A forced unmount stops the drain, marks the file system
+	 * unmounted, and then calls zfsvfs_teardown(), which comes here
+	 * again. Once unmounted the drain must already be shut down.
+	 */
+	IMPLY(zfsvfs->z_unmounted,
+	    zfsvfs->z_drain_state == ZFS_DRAIN_SHUTDOWN);
 
 	mutex_enter(&zfsvfs->z_drain_lock);
 	while (zfsvfs->z_drain_state != ZFS_DRAIN_SHUTDOWN) {
