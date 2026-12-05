@@ -66,8 +66,11 @@ ENTRY(longjmp)
 	ldp	x27, x28, [x0], #16
 	ldp	x29, x30, [x0], #16
 
-	/* Load the return value */
-	mov	x0, x1
+	/*
+	 * longjmp(label_t *) takes no value argument, so x1 is whatever
+	 * the caller left there; return 1 as the other ports do.
+	 */
+	mov	x0, #1
 	ret
 SET_SIZE(longjmp)
 
