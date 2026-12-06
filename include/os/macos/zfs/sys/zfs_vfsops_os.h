@@ -145,6 +145,12 @@ struct zfsvfs {
 	uint64_t	z_findernotify_space;
 
 	zfs_mimic_t z_mimic;
+	/* com.apple.disable.spotlight; see zfs_spotlight_bits() */
+	zfs_spotlight_mode_t z_spotlight;
+	/* The synthetic .metadata_never_index (zfs_neverindex.c) */
+	kmutex_t	z_neverindex_lock;
+	struct vnode	*z_neverindex_vp;	/* last made, not held */
+	uint32_t	z_neverindex_vid;	/* its vnode_vid() */
 #endif
 	uint64_t	z_replay_eof;	/* New end of file - replay only */
 	sa_attr_type_t	*z_attr_table;	/* SA attr mapping->id */

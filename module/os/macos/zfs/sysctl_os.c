@@ -872,6 +872,38 @@ extern int zfs_auto_snapshot;
 
 extern unsigned int zfs_disable_spotlight;
 extern unsigned int zfs_disable_trashes;
+extern void zfs_spotlight_purge_async(void);
+extern uint_t zfs_spotlight_tunable_bits(unsigned int value);
+
+/*
+ * zfs_disable_spotlight: 2 makes every mount behave as at least
+ * com.apple.disable.spotlight=on, any other non-zero value as full.
+ * When what the value stands for changes, names
+ * that became hidden (or visible) are purged from xnu's name cache on
+ * every mounted ZFS file system, snapshots included.
+ */
+int
+param_set_disable_spotlight(ZFS_MODULE_PARAM_ARGS)
+{
+	unsigned int val = zfs_disable_spotlight;
+	unsigned int old;
+	int err;
+
+	err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == (user_addr_t)NULL)
+		return (err);
+
+	/* Each writer sees the value it replaced, so no change is missed */
+	old = atomic_swap_uint(&zfs_disable_spotlight, val);
+	/*
+	 * From a task: the purge can wait on I/O, and this handler runs
+	 * under xnu's global sysctl lock.
+	 */
+	if (zfs_spotlight_tunable_bits(old) != zfs_spotlight_tunable_bits(val))
+		zfs_spotlight_purge_async();
+
+	return (0);
+}
 
 /* u64 just to sure it works */
 static uint64_t kstat_spa_version = SPA_VERSION;
@@ -922,7 +954,8 @@ ZFS_MODULE_IMPL( , zfs_admin_snapshot, zfs_admin_snapshot,
     UINT, ZMOD_RW, "Allow mkdir/rmdir in .zfs/snapshot");
 ZFS_MODULE_IMPL( , zfs_auto_snapshot, zfs_auto_snapshot,
     UINT, ZMOD_RW, "Automatically mount snapshots on access");
-ZFS_MODULE_IMPL( , zfs_disable_spotlight, zfs_disable_spotlight,
-    UINT, ZMOD_RW, "Forcefully stop spotlight");
+ZFS_MODULE_PARAM_CALL_IMPL(_tunable, zfs_disable_spotlight, ZMOD_RW,
+    param_set_disable_spotlight_args(zfs_disable_spotlight),
+    "com.apple.disable.spotlight for every dataset: 1 full, 2 on");
 ZFS_MODULE_IMPL( , zfs_disable_trashes, zfs_disable_trashes,
     UINT, ZMOD_RW, "Forcefully stop .Trashes");

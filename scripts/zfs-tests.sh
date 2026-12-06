@@ -47,6 +47,9 @@ KMEMLEAK=""
 KEEP_VDEV_FILE_TUNABLE=${KEEP_VDEV_FILE_TUNABLE:-no}
 VDEV_FILE_TUNABLE="kstat.zfs.darwin.tunable.zfs_vdev.file.close_on_unmount"
 VDEV_FILE_TUNABLE_SAVED=""
+KEEP_SPOTLIGHT_TUNABLE=${KEEP_SPOTLIGHT_TUNABLE:-no}
+SPOTLIGHT_TUNABLE="kstat.zfs.darwin.tunable.zfs_disable_spotlight"
+SPOTLIGHT_TUNABLE_SAVED=""
 
 # Override some defaults if on FreeBSD
 if [ "$UNAME" = "FreeBSD" ] ; then
@@ -133,6 +136,19 @@ restore_macos_vdev_file_tunable() {
 }
 
 #
+# Put back the value of the macOS zfs_disable_spotlight tunable that was
+# saved at the start of the run.  Runs whether or not '-k' was given, and
+# only once (fail() calls cleanup() before the EXIT trap does).
+#
+restore_macos_spotlight_tunable() {
+	if [ -n "$SPOTLIGHT_TUNABLE_SAVED" ]; then
+		sudo sysctl "$SPOTLIGHT_TUNABLE=$SPOTLIGHT_TUNABLE_SAVED" \
+		    >/dev/null || echo "Failed to restore $SPOTLIGHT_TUNABLE"
+		SPOTLIGHT_TUNABLE_SAVED=""
+	fi
+}
+
+#
 # Attempt to remove loopback devices and files which where created earlier
 # by this script to run the test framework.  The '-k' option may be passed
 # to the script to suppress cleanup for debugging purposes.
@@ -140,6 +156,7 @@ restore_macos_vdev_file_tunable() {
 cleanup() {
 	if [ "$UNAME" = "Darwin" ] ; then
 		restore_macos_vdev_file_tunable
+		restore_macos_spotlight_tunable
 	fi
 
 	if [ "$CLEANUP" = "no" ]; then
@@ -583,6 +600,11 @@ ENVIRONMENT:
 	            as it is.  By default it is set to 0 for the run (file
 	            vdevs stay open across dataset unmounts) and restored
 	            on exit.
+	KEEP_SPOTLIGHT_TUNABLE=yes
+	            macOS only: leave the zfs_disable_spotlight tunable as it
+	            is.  By default it is set to 2 for the run (every dataset
+	            behaves as com.apple.disable.spotlight=on) and restored
+	            on exit.
 
 EXAMPLES:
 # Run the default ${DEFAULT_RUNFILES//\.run/} suite of tests and output the configuration used.
@@ -901,6 +923,28 @@ if [ "$UNAME" = "Darwin" ] && [ "$KEEP_VDEV_FILE_TUNABLE" != "yes" ]; then
 fi
 
 #
+# On macOS keep Spotlight and fseventsd out of every test dataset, by
+# making each behave as com.apple.disable.spotlight=on for the run (value
+# 2: the two directories are refused, and no .metadata_never_index is
+# added to dataset roots that tests expect to be empty);
+# their .Spotlight-V100 and .fseventsd change datasets behind the tests'
+# backs (incremental receives, space accounting) and can hold up unmounts
+# and exports.  The old value is restored on exit.
+# KEEP_SPOTLIGHT_TUNABLE=yes leaves the tunable as it is.
+#
+if [ "$UNAME" = "Darwin" ] && [ "$KEEP_SPOTLIGHT_TUNABLE" != "yes" ]; then
+	_saved=$(sysctl -n "$SPOTLIGHT_TUNABLE" 2>/dev/null)
+	if [ -z "$_saved" ]; then
+		echo "$PROG: $SPOTLIGHT_TUNABLE not found; leaving Spotlight alone"
+	elif sudo sysctl "$SPOTLIGHT_TUNABLE=2" >/dev/null; then
+		SPOTLIGHT_TUNABLE_SAVED="$_saved"
+	else
+		fail "Couldn't set $SPOTLIGHT_TUNABLE=2"
+	fi
+	unset _saved
+fi
+
+#
 # Attempt to cleanup all previous state for a new test run.
 #
 if [ "$CLEANUPALL" = "yes" ]; then
@@ -1059,6 +1103,7 @@ msg "TAGS:            $TAGS"
 msg "STACK_TRACER:    $STACK_TRACER"
 msg "Keep pool(s):    $KEEP"
 msg "Keep vdev_file tunable: $KEEP_VDEV_FILE_TUNABLE"
+msg "Keep spotlight tunable: $KEEP_SPOTLIGHT_TUNABLE"
 msg "Missing util(s): $STF_MISSING_BIN"
 msg ""
 
