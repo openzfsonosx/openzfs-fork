@@ -65,6 +65,14 @@ typedef struct zfs_apfs_bulkaccess {
 #define	ZFS_APFSIOC_BULKACCESS	_IOW('J', 13, zfs_apfs_bulkaccess_t)
 
 /*
+ * APFS-private next hard link, 'J' 10, 0xc0084a0a: one uint64_t, in a
+ * file id or link id, out the file's first or next link id, 0 at the
+ * end. Used by mds once ZFS_APFSIOC_BULKACCESS answers. Behaviour
+ * measured on APFS, macOS 27.3; see zfs_apfs_next_link().
+ */
+#define	ZFS_APFSIOC_NEXT_LINK	_IOWR('J', 10, uint64_t)
+
+/*
  * Account for user timespec structure differences
  */
 #ifdef ZFS_LEOPARD_ONLY
@@ -243,6 +251,8 @@ extern void zfs_zrele_async(znode_t *zp);
 extern int zfs_bulkaccess_hfs(struct vnode *vp, ulong_t cmd, caddr_t data,
     vfs_context_t ctx);
 extern int zfs_bulkaccess_apfs(struct vnode *vp, caddr_t data,
+    vfs_context_t ctx);
+extern int zfs_apfs_next_link(struct vnode *vp, caddr_t data,
     vfs_context_t ctx);
 
 /*
