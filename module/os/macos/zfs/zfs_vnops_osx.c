@@ -1007,6 +1007,11 @@ zfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 			error = zfs_bulkaccess_apfs(ap->a_vp, ap->a_data,
 			    ap->a_context);
 			break;
+		case ZFS_APFSIOC_NEXT_LINK:
+			/* ... and then walks a file's hard links with this */
+			error = zfs_apfs_next_link(ap->a_vp, ap->a_data,
+			    ap->a_context);
+			break;
 
 #ifdef FSIOC_FIOSEEKHOLE
 		case FSIOC_FIOSEEKHOLE:

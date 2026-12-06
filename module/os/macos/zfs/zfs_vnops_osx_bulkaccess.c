@@ -621,3 +621,96 @@ zfs_bulkaccess_apfs(struct vnode *vp, caddr_t data, vfs_context_t ctx)
 	rq.br_results = (user_addr_t)a->results;
 	return (ba_run(vp, &ba_form_apfs, &rq, ctx));
 }
+
+/*
+ * The APFS-private 'J' 10, next hard link: the 64-bit counterpart of
+ * HFSIOC_NEXT_LINK. Once ZFS_APFSIOC_BULKACCESS answers, mds also uses
+ * this (SpotlightIndex si_apfs_next_link) to walk the names of a file.
+ * Behaviour measured on APFS (macOS 27.3) with a file of three links:
+ * the argument is one uint64_t, in and out, on the volume root (EINVAL
+ * on any other vnode); a file id returns the file's first link id, a
+ * link id the next one, the last link id 0; a file with one link or a
+ * directory returns 0; an id that does not exist fails with ENOENT;
+ * EACCES unless root (we also let the mount's owner in, as HFS does).
+ *
+ * ZFS keeps no link ids on disk: they are made up when a hard link is
+ * looked up and live in z_hardlinks until unmount. So only the links
+ * seen since the dataset was mounted are returned, in ascending link
+ * id, and a link id may coincide with another file's id; a link id
+ * match is tried first, as zfs_vfs_vget does.
+ */
+int
+zfs_apfs_next_link(struct vnode *vp, caddr_t data, vfs_context_t ctx)
+{
+	zfsvfs_t *zfsvfs = VTOZ(vp)->z_zfsvfs;
+	kauth_cred_t cr = vfs_context_ucred(ctx);
+	uint64_t *idp = (uint64_t *)data;
+	uint64_t id, fileid, next = 0;
+	hardlinks_t *search = NULL, *hl = NULL;
+	boolean_t found = B_FALSE;
+	znode_t *zp;
+	int error;
+
+	if (idp == NULL)
+		return (SET_ERROR(EINVAL));
+	if (!kauth_cred_issuser(cr) &&
+	    kauth_cred_getuid(cr) != vfs_statfs(zfsvfs->z_vfs)->f_owner)
+		return (SET_ERROR(EACCES));
+	if (!vnode_isvroot(vp))
+		return (SET_ERROR(EINVAL));
+	id = *idp;
+	if (id == 0)
+		return (SET_ERROR(ENOENT));
+
+	/*
+	 * hardlinks_t holds a PATH_MAX name: not for the stack.  Allocate
+	 * and free the search node outside the lock.
+	 */
+	if (id <= UINT32_MAX) {
+		search = kmem_zalloc(sizeof (hardlinks_t), KM_SLEEP);
+		search->hl_linkid = (uint32_t)id;
+	}
+
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
+	if (search != NULL)
+		hl = avl_find(&zfsvfs->z_hardlinks_linkid, search, NULL);
+	if (hl != NULL) {
+		/* a link id: the file's next one in link id order */
+		found = B_TRUE;
+		fileid = hl->hl_fileid;
+		while ((hl = AVL_NEXT(&zfsvfs->z_hardlinks_linkid,
+		    hl)) != NULL) {
+			if (hl->hl_fileid == fileid) {
+				next = hl->hl_linkid;
+				break;
+			}
+		}
+	} else {
+		/* a file id: the file's first link id, if it has any */
+		fileid = INO_XNUTOZFS(id, zfsvfs->z_root);
+		for (hl = avl_first(&zfsvfs->z_hardlinks_linkid); hl != NULL;
+		    hl = AVL_NEXT(&zfsvfs->z_hardlinks_linkid, hl)) {
+			if (hl->hl_fileid == fileid) {
+				found = B_TRUE;
+				next = hl->hl_linkid;
+				break;
+			}
+		}
+	}
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+	if (search != NULL)
+		kmem_free(search, sizeof (hardlinks_t));
+
+	if (!found) {
+		/* no links known: 0 if the object exists, else ENOENT */
+		if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
+			return (error);
+		error = zfs_zget(zfsvfs, fileid, &zp);
+		zfs_exit(zfsvfs, FTAG);
+		if (error != 0)
+			return (SET_ERROR(ENOENT));
+		vnode_put(ZTOV(zp));
+	}
+	*idp = next;
+	return (0);
+}
