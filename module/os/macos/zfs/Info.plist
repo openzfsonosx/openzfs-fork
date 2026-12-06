@@ -10,6 +10,8 @@
 	<string>zfs</string>
 	<key>CFBundleIdentifier</key>
 	<string>org.openzfsonosx.zfs</string>
+	<key>OSBundleForceDTraceInit</key>
+	<true/>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
