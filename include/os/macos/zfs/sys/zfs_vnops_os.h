@@ -44,6 +44,27 @@ extern "C" {
     IOCBASECMD(SPOTLIGHT_IOC_GET_LAST_MTIME)
 
 /*
+ * APFS-private bulk access check, 'J' 13, 0x80284a0d. Observed on macOS
+ * 27.3 sent by mds to the root of APFS volumes and of volumes calling
+ * themselves "zfs" (the HFS form, HFSIOC_EXT_BULKACCESS in
+ * hfs_internal.h, goes to HFS+ only). Apple does not publish it; the
+ * layout below was reverse-engineered from two traced calls and is an
+ * assumption. zfs_bulkaccess_apfs() refuses anything that does not fit
+ * it with ENOTTY, which is what mds got before this was implemented.
+ */
+typedef struct zfs_apfs_bulkaccess {
+	uint32_t	num_files;	/* 0: ids in file_ids (1 and 3 seen) */
+	uint32_t	map_size;	/* 4: bytes in bitmap (65536 seen) */
+	uint64_t	file_ids;	/* 8: user ptr, uint64_t per id */
+	uint64_t	results;	/* 16: user ptr, errno byte per id */
+	uint64_t	bitmap;		/* 24: user ptr, map_size bytes, out */
+	uint32_t	mode;		/* 32: always 4 so far, read as R_OK */
+	uint32_t	pad;		/* 36: 0 so far, not checked */
+} zfs_apfs_bulkaccess_t;
+
+#define	ZFS_APFSIOC_BULKACCESS	_IOW('J', 13, zfs_apfs_bulkaccess_t)
+
+/*
  * Account for user timespec structure differences
  */
 #ifdef ZFS_LEOPARD_ONLY
@@ -217,6 +238,12 @@ extern void  getfinderinfo(znode_t *zp, cred_t *cr, finderinfo_t *fip);
 extern uint32_t getuseraccess(znode_t *zp, vfs_context_t ctx);
 extern void  finderinfo_update(uint8_t *finderinfo, znode_t *zp);
 extern void zfs_zrele_async(znode_t *zp);
+
+/* zfs_vnops_osx_bulkaccess.c, Spotlight's bulk access fsctls */
+extern int zfs_bulkaccess_hfs(struct vnode *vp, ulong_t cmd, caddr_t data,
+    vfs_context_t ctx);
+extern int zfs_bulkaccess_apfs(struct vnode *vp, caddr_t data,
+    vfs_context_t ctx);
 
 /*
  * OSX ACL Helper funcions

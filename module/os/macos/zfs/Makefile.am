@@ -232,6 +232,7 @@ zfs_SOURCES = \
 	../../../zfs/zfs_vnops.c \
 	zfs_vnops_os.c \
 	zfs_vnops_osx.c \
+	zfs_vnops_osx_bulkaccess.c \
 	zfs_vnops_osx_lib.c \
 	zfs_vnops_osx_xattr.c \
 	zfs_znode.c \
