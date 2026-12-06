@@ -1531,6 +1531,43 @@ zfs_znode_free(znode_t *zp)
  *
  *		have_tx == !(flag & ATTR_ATIME)
  */
+/*
+ * Determine whether the znode's atime must be updated: as on Linux and
+ * FreeBSD, with relatime only if the previous atime is not later than the
+ * mtime or the ctime, or is at least a day old. Only called when the file
+ * system has atime updates enabled.
+ */
+boolean_t
+zfs_relatime_need_update(const znode_t *zp)
+{
+	uint64_t mtime[2], ctime[2];
+	sa_bulk_attr_t bulk[2];
+	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
+	timestruc_t now;
+	int count = 0;
+
+	if (zp->z_sa_hdl == NULL)
+		return (B_TRUE);
+
+	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MTIME(zfsvfs), NULL, mtime, 16);
+	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_CTIME(zfsvfs), NULL, ctime, 16);
+	if (sa_bulk_lookup(zp->z_sa_hdl, bulk, count) != 0)
+		return (B_TRUE);
+
+	if (mtime[0] > zp->z_atime[0] || (mtime[0] == zp->z_atime[0] &&
+	    mtime[1] >= zp->z_atime[1]))
+		return (B_TRUE);
+	if (ctime[0] > zp->z_atime[0] || (ctime[0] == zp->z_atime[0] &&
+	    ctime[1] >= zp->z_atime[1]))
+		return (B_TRUE);
+
+	gethrestime(&now);
+	if ((int64_t)now.tv_sec - (int64_t)zp->z_atime[0] >= 24 * 60 * 60)
+		return (B_TRUE);
+
+	return (B_FALSE);
+}
+
 void
 zfs_tstamp_update_setup_ext(znode_t *zp, uint_t flag, uint64_t mtime[2],
     uint64_t ctime[2], boolean_t have_tx)

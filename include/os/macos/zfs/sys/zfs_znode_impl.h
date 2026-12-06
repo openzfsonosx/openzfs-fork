@@ -176,8 +176,11 @@ extern unsigned int zfs_object_mutex_size;
 }
 
 #define	ZFS_ACCESSTIME_STAMP(zfsvfs, zp)	\
-    if ((zfsvfs)->z_atime && !vfs_isrdonly(zfsvfs->z_vfs))	\
+    if ((zfsvfs)->z_atime && !vfs_isrdonly(zfsvfs->z_vfs) &&	\
+	(!(zfsvfs)->z_relatime || zfs_relatime_need_update(zp)))	\
 		zfs_tstamp_update_setup_ext(zp, ACCESSED, NULL, NULL, B_FALSE);
+
+extern boolean_t zfs_relatime_need_update(const struct znode *);
 
 extern void	zfs_tstamp_update_setup_ext(struct znode *,
     uint_t, uint64_t [2], uint64_t [2], boolean_t);
