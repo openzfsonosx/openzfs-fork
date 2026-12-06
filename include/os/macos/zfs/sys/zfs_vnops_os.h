@@ -298,6 +298,36 @@ extern const char *zpl_xattr_prefixname(const char *name);
 extern void zfs_findernotify_refresh(struct mount *mp);
 extern void zfs_purgevfs(struct mount *mp, boolean_t reload);
 
+/*
+ * com.apple.disable.spotlight and the tunable zfs_disable_spotlight
+ * (zfs_vnops_osx.c). The effective mode of a mount is a set of these
+ * bits; zfs_spotlight_name() returns the bit that governs a name in the
+ * root directory of a dataset, or 0.
+ */
+#define	ZFS_SPOTLIGHT_FSEVENTSD		0x1	/* hide .fseventsd */
+#define	ZFS_SPOTLIGHT_V100		0x2	/* hide .Spotlight-V100 */
+#define	ZFS_SPOTLIGHT_NEVERINDEX	0x4	/* .metadata_never_index */
+#define	ZFS_SPOTLIGHT_DIRS	(ZFS_SPOTLIGHT_FSEVENTSD | ZFS_SPOTLIGHT_V100)
+#define	ZFS_SPOTLIGHT_ALL	(ZFS_SPOTLIGHT_DIRS | ZFS_SPOTLIGHT_NEVERINDEX)
+
+struct zfsvfs;
+extern unsigned int zfs_disable_spotlight;
+extern uint_t zfs_spotlight_prop_bits(uint64_t value);
+extern uint_t zfs_spotlight_tunable_bits(unsigned int value);
+extern uint_t zfs_spotlight_bits(struct zfsvfs *zfsvfs);
+extern uint_t zfs_spotlight_name(znode_t *dzp, const char *name,
+    size_t namelen);
+extern int zfs_spotlight_lookup_error(uint_t bits, uint_t which,
+    uint32_t nameiop, uint32_t cnflags);
+extern boolean_t zfs_spotlight_hidden(uint_t bits, uint_t which);
+extern int zfs_spotlight_refuse(struct vnode *dvp,
+    struct componentname *cnp);
+extern int zfs_spotlight_refuse_remove(struct vnode *dvp,
+    struct componentname *cnp);
+extern void zfs_spotlight_purge(struct zfsvfs *zfsvfs);
+extern void zfs_spotlight_purge_all(void);
+extern void zfs_spotlight_purge_async(void);
+
 
 #ifdef	__cplusplus
 }

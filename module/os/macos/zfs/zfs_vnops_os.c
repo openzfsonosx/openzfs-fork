@@ -52,6 +52,7 @@
 #include <sys/sunddi.h>
 #include <sys/sid.h>
 #include <sys/zfs_ctldir.h>
+#include <sys/zfs_neverindex.h>
 #include <sys/zfs_fuid.h>
 #include <sys/zfs_quota.h>
 #include <sys/zfs_sa.h>
@@ -1485,6 +1486,8 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 	uint8_t		type;
 	int			numdirent = 0;
 	char		*bufptr;
+	uint_t		spotlight_bits = 0;
+	boolean_t	neverindex = B_FALSE;
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
@@ -1521,10 +1524,17 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 	prefetch = zp->z_zn_prefetch;
 	zap = zap_attribute_long_alloc();
 
+	/* com.apple.disable.spotlight hides names in the root only */
+	if (zp->z_id == zfsvfs->z_root)
+		spotlight_bits = zfs_spotlight_bits(zfsvfs);
+	neverindex = (spotlight_bits & ZFS_SPOTLIGHT_NEVERINDEX) != 0;
+
 	/*
-	 * Initialize the iterator cursor.
+	 * Offsets 0 to 3 are the special entries (below); 4, the slot after
+	 * the synthetic .metadata_never_index, is the start of the ZAP too.
+	 * Any other offset is a serialized ZAP cursor.
 	 */
-	if (offset <= 3) {
+	if (offset <= 4) {
 		/*
 		 * Start iteration from the beginning of the directory.
 		 */
@@ -1556,10 +1566,19 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 		size_t namelen;
 		int force_formd_normalized_output;
 		size_t nfdlen;
+		boolean_t from_zap = B_FALSE;
 
 		/*
-		 * Special case `.', `..', and `.zfs'.
+		 * Special case `.', `..', `.zfs' and the synthetic
+		 * .metadata_never_index, at offsets 0 to 3; a special entry
+		 * that is not shown takes no offset of its own, the next
+		 * one is tried. The ZAP entries follow.
 		 */
+		if (offset == 2 && !zfs_show_ctldir(zp))
+			offset = 3;
+		if (offset == 3 && !neverindex)
+			offset = 4;
+
 		if (offset == 0) {
 			(void) strlcpy(zap->za_name, ".", MAXNAMELEN);
 			zap->za_normalization_conflict = 0;
@@ -1577,7 +1596,14 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 			zap->za_normalization_conflict = 0;
 			objnum = ZFSCTL_INO_ROOT;
 			type = DT_DIR;
+		} else if (offset == 3) {
+			(void) strlcpy(zap->za_name, ZFS_NEVERINDEX_NAME,
+			    MAXNAMELEN);
+			zap->za_normalization_conflict = 0;
+			objnum = ZFS_NEVERINDEX_ID;
+			type = DT_REG;
 		} else {
+			from_zap = B_TRUE;
 
 			/*
 			 * Grab next entry.
@@ -1613,6 +1639,19 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 			 */
 			type = ZFS_DIRENT_TYPE(zap->za_first_integer);
 
+			/*
+			 * Leave out what zfs_vnop_lookup() hides, so that
+			 * readdir and lookup agree: advance the cursor as
+			 * for an emitted entry (below), emit nothing.
+			 */
+			if (spotlight_bits != 0 &&
+			    zfs_spotlight_hidden(spotlight_bits,
+			    zfs_spotlight_name(zp, zap->za_name,
+			    strlen(zap->za_name)))) {
+				zap_cursor_advance(&zc);
+				offset = zap_cursor_serialize(&zc);
+				continue;
+			}
 		}
 
 		/* emit start */
@@ -1735,7 +1774,7 @@ zfs_readdir(vnode_t *vp, zfs_uio_t *uio, cred_t *cr, int *eofp,
 		/*
 		 * Move to the next entry, fill in the previous offset.
 		 */
-		if (offset > 2 || (offset == 2 && !zfs_show_ctldir(zp))) {
+		if (from_zap) {
 			zap_cursor_advance(&zc);
 			offset = zap_cursor_serialize(&zc);
 		} else {

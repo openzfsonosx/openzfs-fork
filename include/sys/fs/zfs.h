@@ -202,6 +202,7 @@ typedef enum {
 	ZFS_PROP_DEVDISK,		/* macOS: create IOkit virtual disk */
 	ZFS_PROP_OWNERUID,		/* macOS: owner of new files */
 	ZFS_PROP_OWNERGID,		/* macOS: group of new files */
+	ZFS_PROP_DISABLE_SPOTLIGHT,	/* macOS: block Spotlight, fseventsd */
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -711,6 +712,18 @@ typedef enum zfs_devdisk {
 	ZFS_DEVDISK_OFF,
 	ZFS_DEVDISK_ON
 } zfs_devdisk_t;
+
+/*
+ * Values of com.apple.disable.spotlight. They are stored on disk:
+ * never renumber them.
+ */
+typedef enum zfs_spotlight_mode {
+	ZFS_DISABLE_SPOTLIGHT_OFF = 0,
+	ZFS_DISABLE_SPOTLIGHT_ON = 1,
+	ZFS_DISABLE_SPOTLIGHT_FSEVENTS = 2,
+	ZFS_DISABLE_SPOTLIGHT_V100 = 3,
+	ZFS_DISABLE_SPOTLIGHT_FULL = 4
+} zfs_spotlight_mode_t;
 
 #define	DEFAULT_PBKDF2_ITERATIONS 350000
 #define	MIN_PBKDF2_ITERATIONS 100000

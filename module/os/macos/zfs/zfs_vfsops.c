@@ -28,6 +28,7 @@
 #include <sys/sa.h>
 #include <sys/sa_impl.h>
 #include <sys/zfs_ctldir.h>
+#include <sys/zfs_neverindex.h>
 #include <sys/dmu_objset.h>
 #include <sys/zfs_quota.h>
 
@@ -465,6 +466,24 @@ mimic_changed_cb(void *arg, uint64_t newval)
 	}
 }
 
+/*
+ * com.apple.disable.spotlight. Lookups and readdir read the value through
+ * zfs_spotlight_bits(). The names it hides may sit in xnu's name cache,
+ * which must be purged when the mode changes; this runs in syncing context
+ * when the property is set, where waiting for a vnode can deadlock, so the
+ * purge is left to a task.
+ */
+static void
+disable_spotlight_changed_cb(void *arg, uint64_t newval)
+{
+	zfsvfs_t *zfsvfs = arg;
+	uint64_t oldval = zfsvfs->z_spotlight;
+
+	zfsvfs->z_spotlight = newval;
+	if (zfs_spotlight_prop_bits(oldval) != zfs_spotlight_prop_bits(newval))
+		zfs_spotlight_purge_async();
+}
+
 static void
 acl_type_changed_cb(void *arg, uint64_t newval)
 {
@@ -615,6 +634,9 @@ zfs_register_callbacks(struct mount *vfsp)
 	    zfs_prop_to_name(ZFS_PROP_OWNERGID), ownergid_changed_cb, zfsvfs);
 	error = error ? error : dsl_prop_register(ds,
 	    zfs_prop_to_name(ZFS_PROP_MIMIC), mimic_changed_cb, zfsvfs);
+	error = error ? error : dsl_prop_register(ds,
+	    zfs_prop_to_name(ZFS_PROP_DISABLE_SPOTLIGHT),
+	    disable_spotlight_changed_cb, zfsvfs);
 
 	dsl_pool_config_exit(dmu_objset_pool(os), FTAG);
 	if (error)
@@ -933,6 +955,7 @@ zfsvfs_create_impl(zfsvfs_t **zfvp, zfsvfs_t *zfsvfs, objset_t *os)
 
 	mutex_init(&zfsvfs->z_drain_lock, NULL, MUTEX_DEFAULT, NULL);
 	cv_init(&zfsvfs->z_drain_cv, NULL, CV_DEFAULT, NULL);
+	mutex_init(&zfsvfs->z_neverindex_lock, NULL, MUTEX_DEFAULT, NULL);
 
 	error = zfsvfs_init(zfsvfs, os);
 	if (error != 0) {
@@ -1075,6 +1098,7 @@ zfsvfs_free(zfsvfs_t *zfsvfs)
 	mutex_destroy(&zfsvfs->z_lock);
 	mutex_destroy(&zfsvfs->z_drain_lock);
 	cv_destroy(&zfsvfs->z_drain_cv);
+	mutex_destroy(&zfsvfs->z_neverindex_lock);
 	list_destroy(&zfsvfs->z_all_znodes);
 	ZFS_TEARDOWN_DESTROY(zfsvfs);
 	ZFS_TEARDOWN_INACTIVE_DESTROY(zfsvfs);
@@ -1233,6 +1257,17 @@ zfs_domount(struct mount *vfsp, dev_t mount_dev, char *osname,
 		    "acltype", &pval, NULL)))
 			goto out;
 		acl_type_changed_cb(zfsvfs, pval);
+		/*
+		 * The file system's value when the snapshot is mounted:
+		 * the property is inherited, so asking it of the snapshot
+		 * gets the file system's value. Nothing is cached yet, so
+		 * there is nothing to purge.
+		 */
+		if ((error = dsl_prop_get_integer(osname,
+		    zfs_prop_to_name(ZFS_PROP_DISABLE_SPOTLIGHT), &pval,
+		    NULL)))
+			goto out;
+		zfsvfs->z_spotlight = pval;
 
 		zfsvfs->z_issnap = B_TRUE;
 		zfsvfs->z_os->os_sync = ZFS_SYNC_DISABLED;
@@ -2664,6 +2699,16 @@ zfs_vfs_vget(struct mount *mp, ino64_t ino, vnode_t **vpp,
 	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
 		return (error);
 
+	/*
+	 * The synthetic .metadata_never_index, while shown; its id is no
+	 * DMU object and outside the .zfs range, so it is checked first.
+	 */
+	if (ino == ZFS_NEVERINDEX_ID) {
+		error = zfs_neverindex_vget(zfsvfs, vpp);
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
+
 	/* We also need to handle (.zfs) and (.zfs/snapshot). */
 	if ((ino == ZFSCTL_INO_ROOT) && (zfsvfs->z_ctldir != NULL)) {
 		if (VN_HOLD(zfsvfs->z_ctldir) == 0) {
@@ -2829,6 +2874,14 @@ zfs_vfs_vptofh(vnode_t *vp, int *fhlenp, unsigned char *fhp,
 	if (*fhlenp < sizeof (zfs_zfid_t)) {
 		return (EOVERFLOW);
 	}
+
+	/*
+	 * The synthetic .metadata_never_index has no file handle: its id
+	 * does not fit the 48 bits of zf_object, and it comes and goes
+	 * with a property.
+	 */
+	if (zfs_neverindex_is(vp))
+		return (SET_ERROR(ENOTSUP));
 
 	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
 		return (error);

@@ -198,6 +198,20 @@ pre =
 post =
 tags = ['functional', 'largest_pool']
 
+[tests/functional/macos_spotlight]
+tests = ['macos_spotlight_001_pos', 'macos_spotlight_002_pos',
+    'macos_spotlight_003_pos', 'macos_spotlight_004_pos',
+    'macos_spotlight_005_pos', 'macos_spotlight_006_pos',
+    'macos_spotlight_007_pos', 'macos_spotlight_008_pos']
+tags = ['functional', 'macos_spotlight']
+
+# Lets Spotlight in on purpose.  Not tagged 'functional', so a default run
+# leaves it out; select it with -T macos_spotlight_free.
+[tests/functional/macos_spotlight:spotlight_free]
+tests = ['macos_spotlight_009_pos']
+timeout = 900
+tags = ['macos_spotlight_free']
+
 [tests/functional/mount]
 tests = ['umount_001', 'umountall_001']
 tags = ['functional', 'mount']

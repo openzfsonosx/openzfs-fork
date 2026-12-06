@@ -58,6 +58,7 @@
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_rlock.h>
 #include <sys/zfs_ctldir.h>
+#include <sys/zfs_neverindex.h>
 
 #include <sys/xattr.h>
 #include <sys/utfconv.h>
@@ -116,7 +117,7 @@ static struct vfsops zfs_vfsops_template = {
 #endif
 };
 
-#define	ZFS_VNOP_TBL_CNT	6
+#define	ZFS_VNOP_TBL_CNT	7
 
 static struct vnodeopv_desc *zfs_vnodeop_opv_desc_list[ZFS_VNOP_TBL_CNT] =
 {
@@ -126,6 +127,7 @@ static struct vnodeopv_desc *zfs_vnodeop_opv_desc_list[ZFS_VNOP_TBL_CNT] =
 	&zfs_xdvnodeop_opv_desc,
 	&zfs_fifonodeop_opv_desc,
 	&zfs_ctldir_opv_desc,
+	&zfs_neverindex_opv_desc,
 };
 
 static vfstable_t zfs_vfsconf;
@@ -1766,6 +1768,315 @@ zfs_purgevfs(mount_t mp, boolean_t reload)
 	    zfs_purgevfs_impl, NULL);
 }
 
+/*
+ * com.apple.disable.spotlight
+ *
+ * Spotlight keeps its index in .Spotlight-V100 and fseventsd its log in
+ * .fseventsd, both in the root directory of a volume, and both can hold up
+ * an unmount or an export. The property hides either or both names in the
+ * root directory of a dataset: they cannot be created there, and one that
+ * exists on disk is neither listed nor found by a lookup. In any other
+ * directory they are ordinary names. The zfs_disable_spotlight tunable
+ * adds to the property on every mount: 2 as "on", any other non-zero
+ * value as "full".
+ */
+static const struct {
+	const char	*zsn_name;
+	size_t		zsn_len;
+	uint_t		zsn_bit;
+} zfs_spotlight_names[] = {
+	{ ".fseventsd", sizeof (".fseventsd") - 1,
+	    ZFS_SPOTLIGHT_FSEVENTSD },
+	{ ".Spotlight-V100", sizeof (".Spotlight-V100") - 1,
+	    ZFS_SPOTLIGHT_V100 },
+	{ ".metadata_never_index", sizeof (".metadata_never_index") - 1,
+	    ZFS_SPOTLIGHT_NEVERINDEX },
+};
+
+#define	ZFS_SPOTLIGHT_NNAMES \
+	(sizeof (zfs_spotlight_names) / sizeof (zfs_spotlight_names[0]))
+
+/* The bits a value of the property stands for. */
+uint_t
+zfs_spotlight_prop_bits(uint64_t value)
+{
+	switch (value) {
+	case ZFS_DISABLE_SPOTLIGHT_ON:
+		return (ZFS_SPOTLIGHT_DIRS);
+	case ZFS_DISABLE_SPOTLIGHT_FSEVENTS:
+		return (ZFS_SPOTLIGHT_FSEVENTSD);
+	case ZFS_DISABLE_SPOTLIGHT_V100:
+		return (ZFS_SPOTLIGHT_V100);
+	case ZFS_DISABLE_SPOTLIGHT_FULL:
+		return (ZFS_SPOTLIGHT_ALL);
+	case ZFS_DISABLE_SPOTLIGHT_OFF:
+	default:
+		return (0);
+	}
+}
+
+/*
+ * The bits a value of the zfs_disable_spotlight tunable adds to every
+ * mount: 2 hides the two directories (as the property value "on"), any
+ * other non-zero value also shows .metadata_never_index (as "full").
+ */
+uint_t
+zfs_spotlight_tunable_bits(unsigned int value)
+{
+	switch (value) {
+	case 0:
+		return (0);
+	case 2:
+		return (ZFS_SPOTLIGHT_DIRS);
+	default:
+		return (ZFS_SPOTLIGHT_ALL);
+	}
+}
+
+/*
+ * The effective mode of a mount. Call it once per operation and use the
+ * result throughout, so that one operation sees one mode.
+ */
+uint_t
+zfs_spotlight_bits(zfsvfs_t *zfsvfs)
+{
+	return (zfs_spotlight_tunable_bits(zfs_disable_spotlight) |
+	    zfs_spotlight_prop_bits(zfsvfs->z_spotlight));
+}
+
+/*
+ * The bit governing a component name in directory dzp, or 0: the names
+ * are special only in the root directory of a dataset. The name need not
+ * be NUL-terminated.
+ *
+ * The names are ASCII, which every Unicode normalization form leaves as
+ * it is, so only case needs care. A dataset with casesensitivity=mixed
+ * matches case in ZFS lookups but tells macOS that it is case-insensitive
+ * (no VOL_CAP_FMT_CASE_SENSITIVE), so it is folded like an insensitive
+ * one.
+ */
+uint_t
+zfs_spotlight_name(znode_t *dzp, const char *name, size_t namelen)
+{
+	zfsvfs_t *zfsvfs = dzp->z_zfsvfs;
+	boolean_t fold;
+
+	if (zfsvfs == NULL || dzp->z_id != zfsvfs->z_root || name == NULL)
+		return (0);
+
+	fold = (zfsvfs->z_case != ZFS_CASE_SENSITIVE);
+	for (size_t i = 0; i < ZFS_SPOTLIGHT_NNAMES; i++) {
+		const char *s = zfs_spotlight_names[i].zsn_name;
+		size_t j;
+
+		if (namelen != zfs_spotlight_names[i].zsn_len)
+			continue;
+		for (j = 0; j < namelen; j++) {
+			char a = name[j], b = s[j];
+
+			if (fold && a >= 'A' && a <= 'Z')
+				a += 'a' - 'A';
+			if (fold && b >= 'A' && b <= 'Z')
+				b += 'a' - 'A';
+			if (a != b)
+				break;
+		}
+		if (j == namelen)
+			return (zfs_spotlight_names[i].zsn_bit);
+	}
+	return (0);
+}
+
+/*
+ * What a lookup of a name in the root directory gets when the mode in
+ * bits (zfs_spotlight_bits()) hides it; which is zfs_spotlight_name().
+ * Returns 0 when the name is not hidden.
+ *
+ * Creating the name, or renaming onto it, fails with EINVAL, as mkdir has
+ * always done under zfs_disable_spotlight. Anything else finds nothing
+ * (ENOENT), also when the directory exists on disk; zfs_readdir() hides
+ * the entry through zfs_spotlight_hidden(), which asks this function.
+ *
+ * The alternative policy, refusing creation only and letting an existing
+ * directory through, is to return 0 instead of ENOENT at the end.
+ */
+int
+zfs_spotlight_lookup_error(uint_t bits, uint_t which, uint32_t nameiop,
+    uint32_t cnflags)
+{
+	if ((bits & which & ZFS_SPOTLIGHT_DIRS) == 0)
+		return (0);
+	if ((cnflags & ISLASTCN) && (nameiop == CREATE || nameiop == RENAME))
+		return (SET_ERROR(EINVAL));
+	return (SET_ERROR(ENOENT));
+}
+
+/*
+ * Whether readdir leaves out an on-disk entry of the root directory: one
+ * that a plain lookup does not find, and a real .metadata_never_index
+ * while the synthetic one shadows it.
+ */
+boolean_t
+zfs_spotlight_hidden(uint_t bits, uint_t which)
+{
+	if ((bits & which & ZFS_SPOTLIGHT_NEVERINDEX) != 0)
+		return (B_TRUE);
+	return (zfs_spotlight_lookup_error(bits, which, LOOKUP,
+	    ISLASTCN) != 0);
+}
+
+/*
+ * Refuse to create, link or rename to or from a blocked name in the root
+ * directory: EINVAL for a hidden directory name, EPERM for
+ * .metadata_never_index while the synthetic file is shown.
+ * zfs_vnop_lookup() has normally answered already, but the mode can
+ * change between the lookup and the operation, and zfs_rename() looks the
+ * names up again itself, so a real file of that name must not be reached.
+ */
+int
+zfs_spotlight_refuse(struct vnode *dvp, struct componentname *cnp)
+{
+	znode_t *dzp = VTOZ(dvp);
+	uint_t which, bits;
+
+	if (dzp == NULL || cnp == NULL)
+		return (0);
+	which = zfs_spotlight_name(dzp, cnp->cn_nameptr, cnp->cn_namelen);
+	if (which == 0)
+		return (0);
+	bits = zfs_spotlight_bits(dzp->z_zfsvfs);
+	if ((which & bits & ZFS_SPOTLIGHT_DIRS) != 0)
+		return (SET_ERROR(EINVAL));
+	if ((which & bits & ZFS_SPOTLIGHT_NEVERINDEX) != 0)
+		return (SET_ERROR(EPERM));
+	return (0);
+}
+
+/*
+ * Refuse remove and rmdir of .metadata_never_index by name in the root
+ * while the synthetic file shadows a real one: zfs_remove() and
+ * zfs_rmdir() look the name up in the directory themselves. The hidden
+ * directory names are left to zfs_vnop_lookup(), so that the policy for
+ * an existing directory stays in zfs_spotlight_lookup_error().
+ */
+int
+zfs_spotlight_refuse_remove(struct vnode *dvp, struct componentname *cnp)
+{
+	znode_t *dzp = VTOZ(dvp);
+	uint_t which;
+
+	if (dzp == NULL || cnp == NULL)
+		return (0);
+	which = zfs_spotlight_name(dzp, cnp->cn_nameptr, cnp->cn_namelen);
+	if ((which & ZFS_SPOTLIGHT_NEVERINDEX) != 0 &&
+	    (zfs_spotlight_bits(dzp->z_zfsvfs) & ZFS_SPOTLIGHT_NEVERINDEX) != 0)
+		return (SET_ERROR(EPERM));
+	return (0);
+}
+
+/*
+ * Drop what a change of the effective mode of a mount makes stale from
+ * xnu's name cache: namei() answers a plain lookup from the cache without
+ * calling zfs_vnop_lookup(), so a cached .fseventsd would stay visible
+ * after it became hidden.
+ *
+ * cache_purge() of the root drops every name cached in it. A lookup that
+ * was already past zfs_vnop_lookup() when the mode changed could still
+ * enter its result afterwards, unless the root's name-cache generation
+ * has moved on: cache_purge() of a vnode advances the generation of its
+ * parent, so the in-core vnodes of the names on disk are purged first.
+ * Last, the root's negative entries go, with its negative-cache generation
+ * advanced (zfs_purge_negatives()).
+ *
+ * zfs_purgevfs() would do too much: it purges every vnode of the mount.
+ *
+ * This takes vnodes, may create them and may wait for one being
+ * reclaimed, which can wait for a txg: it must not run in syncing
+ * context, where property callbacks run. They use
+ * zfs_spotlight_purge_async().
+ */
+void
+zfs_spotlight_purge(zfsvfs_t *zfsvfs)
+{
+	char name[MAXNAMELEN];
+	znode_t *rootzp, *zp;
+
+	if (zfs_enter(zfsvfs, FTAG) != 0)
+		return;
+
+	/*
+	 * The synthetic .metadata_never_index goes when the mode no longer
+	 * shows it; one that is open keeps working until closed, as does an
+	 * open real file of that name while it is shadowed.
+	 */
+	if ((zfs_spotlight_bits(zfsvfs) & ZFS_SPOTLIGHT_NEVERINDEX) == 0)
+		zfs_neverindex_recycle(zfsvfs);
+
+	if (zfs_zget(zfsvfs, zfsvfs->z_root, &rootzp) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return;
+	}
+
+	for (size_t i = 0; i < ZFS_SPOTLIGHT_NNAMES; i++) {
+		(void) strlcpy(name, zfs_spotlight_names[i].zsn_name,
+		    sizeof (name));
+		if (zfs_dirlook(rootzp, name, &zp, 0, NULL, NULL) != 0)
+			continue;
+		if (ZTOV(zp) != NULL)
+			cache_purge(ZTOV(zp));
+		zrele(zp);
+	}
+
+	cache_purge(ZTOV(rootzp));
+	zfs_purge_negatives(ZTOV(rootzp));
+
+	zrele(rootzp);
+	zfs_exit(zfsvfs, FTAG);
+}
+
+static int
+zfs_spotlight_purge_callback(mount_t mp, void *arg)
+{
+	zfsvfs_t *zfsvfs = zfs_vnode_cap_zfsvfs(mp);
+
+	(void) arg;
+	if (zfsvfs != NULL)
+		zfs_spotlight_purge(zfsvfs);
+	return (VFS_RETURNED);
+}
+
+/* Purge every mounted ZFS file system, snapshots included. */
+void
+zfs_spotlight_purge_all(void)
+{
+	vfs_iterate(LK_NOWAIT, zfs_spotlight_purge_callback, NULL);
+}
+
+/*
+ * zfs_spotlight_purge_all() from a task. A request made while one is
+ * pending is folded into it; the flag is cleared before the task purges,
+ * so a request made while it runs gets a task of its own.
+ */
+static volatile uint_t zfs_spotlight_purge_pending = 0;
+
+static void
+zfs_spotlight_purge_task(void *arg)
+{
+	(void) arg;
+	(void) atomic_swap_uint(&zfs_spotlight_purge_pending, 0);
+	zfs_spotlight_purge_all();
+}
+
+void
+zfs_spotlight_purge_async(void)
+{
+	if (atomic_cas_uint(&zfs_spotlight_purge_pending, 0, 1) != 0)
+		return;
+	if (taskq_dispatch(system_taskq, zfs_spotlight_purge_task, NULL,
+	    TQ_SLEEP) == TASKQID_INVALID)
+		(void) atomic_swap_uint(&zfs_spotlight_purge_pending, 0);
+}
+
 int
 zfs_vnop_lookup(struct vnop_lookup_args *ap)
 #if 0
@@ -1784,6 +2095,7 @@ zfs_vnop_lookup(struct vnop_lookup_args *ap)
 	int direntflags = 0;
 	char *filename = NULL;
 	int filename_num_bytes = 0;
+	uint_t spotlight_which;
 
 	*ap->a_vpp = NULL;	/* In case we return an error */
 
@@ -1800,6 +2112,44 @@ zfs_vnop_lookup(struct vnop_lookup_args *ap)
 	filename = kmem_cache_alloc(vnop_lookup_cache, KM_SLEEP);
 	memcpy(filename, cnp->cn_nameptr, cnp->cn_namelen);
 	filename[cnp->cn_namelen] = '\0';
+
+	/*
+	 * A name hidden by com.apple.disable.spotlight is refused before the
+	 * name cache is asked, and no negative entry is made for it, so that
+	 * nothing cached about it outlives a change of mode.
+	 */
+	spotlight_which = zfs_spotlight_name(VTOZ(ap->a_dvp), filename,
+	    cnp->cn_namelen);
+	if (spotlight_which != 0) {
+		/*
+		 * Never name-cached, in any mode, positive or negative (as
+		 * hfs_lookup() does for its reserved names): xnu enters a
+		 * found vnode only with MAKEENTRY, and so does the negative
+		 * entry below. A lookup in flight across a change of mode
+		 * then cannot leave an entry that outlives the change.
+		 */
+		cnp->cn_flags &= ~MAKEENTRY;
+		error = zfs_spotlight_lookup_error(
+		    zfs_spotlight_bits(VTOZ(ap->a_dvp)->z_zfsvfs),
+		    spotlight_which, cnp->cn_nameiop, cnp->cn_flags);
+		if (error != 0)
+			goto exit;
+	}
+
+	/*
+	 * While shown, .metadata_never_index in the root is the synthetic
+	 * file, for every kind of lookup, and a real file of that name is
+	 * out of reach. Its vnode is never name-cached (VNFS_CANTCACHE), so
+	 * every lookup of the name comes here. Removing, renaming or linking
+	 * it is refused by identity (zfs_neverindex_is()).
+	 */
+	if ((spotlight_which & ZFS_SPOTLIGHT_NEVERINDEX) != 0 &&
+	    (zfs_spotlight_bits(VTOZ(ap->a_dvp)->z_zfsvfs) &
+	    ZFS_SPOTLIGHT_NEVERINDEX) != 0) {
+		error = zfs_neverindex_get(VTOZ(ap->a_dvp)->z_zfsvfs,
+		    ap->a_dvp, ap->a_vpp);
+		goto exit;
+	}
 
 	/*
 	 * cache_lookup() returns 0 for no-entry
@@ -1876,7 +2226,7 @@ exit:
 	if (*ap->a_vpp != NULL && zp == NULL)
 		zp = VTOZ(*ap->a_vpp);
 
-	if (error == 0 && (zp != NULL))
+	if (error == 0 && (zp != NULL) && !zfs_neverindex_is(*ap->a_vpp))
 		zfs_cache_name(*ap->a_vpp, ap->a_dvp, filename);
 
 	dprintf("-vnop_lookup %d : dvp %llu '%s'\n", error,
@@ -1909,6 +2259,9 @@ zfs_vnop_create(struct vnop_create_args *ap)
 	znode_t *zp = NULL;
 
 	dprintf("vnop_create: '%s'\n", cnp->cn_nameptr);
+
+	if ((error = zfs_spotlight_refuse(ap->a_dvp, cnp)) != 0)
+		return (error);
 
 	/*
 	 * extern int zfs_create(struct vnode *dvp, char *name, vattr_t *vap,
@@ -2166,6 +2519,12 @@ zfs_vnop_remove(struct vnop_remove_args *ap)
 
 	dprintf("vnop_remove: %p (%s)\n", ap->a_vp, ap->a_cnp->cn_nameptr);
 
+	/* The synthetic .metadata_never_index, or a real one it shadows */
+	if (zfs_neverindex_is(ap->a_vp))
+		return (SET_ERROR(EPERM));
+	if ((error = zfs_spotlight_refuse_remove(ap->a_dvp, ap->a_cnp)) != 0)
+		return (error);
+
 	/*
 	 * extern int zfs_remove ( struct vnode *dvp, char *name, cred_t *cr,
 	 *     caller_context_t *ct, int flags);
@@ -2203,16 +2562,9 @@ zfs_vnop_mkdir(struct vnop_mkdir_args *ap)
 
 	dprintf("vnop_mkdir '%s'\n", ap->a_cnp->cn_nameptr);
 
-	if (zfs_disable_spotlight) {
-		/* Let's deny OS X fseventd */
-	    if (ap->a_cnp->cn_nameptr &&
-		    strcmp(ap->a_cnp->cn_nameptr, ".fseventsd") == 0)
-			return (EINVAL);
-		/* spotlight */
-		if (ap->a_cnp->cn_nameptr &&
-		    strcmp(ap->a_cnp->cn_nameptr, ".Spotlight-V100") == 0)
-			return (EINVAL);
-	}
+	/* .fseventsd and .Spotlight-V100, in the root directory only */
+	if ((error = zfs_spotlight_refuse(ap->a_dvp, ap->a_cnp)) != 0)
+		return (error);
 	if (zfs_disable_trashes) {
 		/* Let's deny OS X .trashes */
 	    if (ap->a_cnp->cn_nameptr &&
@@ -2262,6 +2614,9 @@ zfs_vnop_rmdir(struct vnop_rmdir_args *ap)
 	int error;
 
 	dprintf("vnop_rmdir\n");
+
+	if ((error = zfs_spotlight_refuse_remove(ap->a_dvp, ap->a_cnp)) != 0)
+		return (error);
 
 	/*
 	 * extern int zfs_rmdir(struct vnode *dvp, char *name,
@@ -2602,6 +2957,15 @@ zfs_vnop_rename(struct vnop_rename_args *ap)
 
 	dprintf("vnop_rename\n");
 
+	/* The synthetic .metadata_never_index, as source or target */
+	if (zfs_neverindex_is(ap->a_fvp) || zfs_neverindex_is(ap->a_tvp))
+		return (SET_ERROR(EPERM));
+
+	/* Hidden names in the root directory, as source or target */
+	if ((error = zfs_spotlight_refuse(ap->a_fdvp, ap->a_fcnp)) != 0 ||
+	    (error = zfs_spotlight_refuse(ap->a_tdvp, ap->a_tcnp)) != 0)
+		return (error);
+
 	/*
 	 * extern int zfs_rename(struct vnode *sdvp, char *snm,
 	 *     struct vnode *tdvp, char *tnm, cred_t *cr, caller_context_t *ct,
@@ -2671,6 +3035,15 @@ zfs_vnop_renamex(struct vnop_renamex_args *ap)
 	int error;
 
 	dprintf("vnop_renamex flags 0x%x\n", ap->a_flags);
+
+	/* The synthetic .metadata_never_index, as source or target */
+	if (zfs_neverindex_is(ap->a_fvp) || zfs_neverindex_is(ap->a_tvp))
+		return (SET_ERROR(EPERM));
+
+	/* Hidden names in the root directory, as source or target */
+	if ((error = zfs_spotlight_refuse(ap->a_fdvp, ap->a_fcnp)) != 0 ||
+	    (error = zfs_spotlight_refuse(ap->a_tdvp, ap->a_tcnp)) != 0)
+		return (error);
 
 	/*
 	 * VFS_RENAME_SECLUDE (private) is not implemented and is treated
@@ -2768,6 +3141,9 @@ zfs_vnop_symlink(struct vnop_symlink_args *ap)
 
 	dprintf("vnop_symlink\n");
 
+	if ((error = zfs_spotlight_refuse(ap->a_dvp, ap->a_cnp)) != 0)
+		return (error);
+
 	/*
 	 * extern int zfs_symlink(struct vnode *dvp, struct vnode **vpp,
 	 *     char *name, vattr_t *vap, char *link, cred_t *cr);
@@ -2832,6 +3208,13 @@ zfs_vnop_link(struct vnop_link_args *ap)
 	int error;
 
 	dprintf("vnop_link\n");
+
+	if (zfs_neverindex_is(ap->a_vp))
+		return (SET_ERROR(EPERM));
+
+	/* The new name; the source is a vnode, not a name */
+	if ((error = zfs_spotlight_refuse(ap->a_tdvp, ap->a_cnp)) != 0)
+		return (error);
 
 	/* XXX Translate this inside zfs_link() instead. */
 	if (vnode_mount(ap->a_vp) != vnode_mount(ap->a_tdvp)) {
@@ -4636,6 +5019,10 @@ zfs_vnop_exchange(struct vnop_exchange_args *ap)
 		return (EINVAL);
 	}
 
+	/* The synthetic .metadata_never_index; as fvp it has its own vnop */
+	if (zfs_neverindex_is(tvp))
+		return (SET_ERROR(EPERM));
+
 	fzp = VTOZ(fvp);
 	zfsvfs = fzp->z_zfsvfs;
 
@@ -4819,6 +5206,7 @@ zfs_vnop_readdirattr(struct vnop_readdirattr_args *ap)
 	void *varptr;  /* variable-length storage area */
 	boolean_t user64 = vfs_context_is64bit(ap->a_context);
 	int prefetch = 0;
+	uint_t spotlight_bits = 0;
 	int error = 0;
 
 #if 0
@@ -4877,6 +5265,10 @@ zfs_vnop_readdirattr(struct vnop_readdirattr_args *ap)
 	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
 		return (error);
 
+	/* As in zfs_readdir() */
+	if (zp->z_id == zfsvfs->z_root)
+		spotlight_bits = zfs_spotlight_bits(zfsvfs);
+
 	/*
 	 * Initialize the zap iterator cursor.
 	 */
@@ -4931,6 +5323,15 @@ zfs_vnop_readdirattr(struct vnop_readdirattr_args *ap)
 
 			objnum = ZFS_DIRENT_OBJ(zap.za_first_integer);
 			vtype = DTTOVT(ZFS_DIRENT_TYPE(zap.za_first_integer));
+			/* As in zfs_readdir(): leave out what lookup hides */
+			if (spotlight_bits != 0 &&
+			    zfs_spotlight_hidden(spotlight_bits,
+			    zfs_spotlight_name(zp, zap.za_name,
+			    strlen(zap.za_name)))) {
+				zap_cursor_advance(&zc);
+				offset = zap_cursor_serialize(&zc);
+				continue;
+			}
 			/* Check if vtype is MIA */
 			if ((vtype == 0) && !prefetch && (alp->dirattr ||
 			    alp->fileattr ||
@@ -5130,6 +5531,13 @@ zfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 	/* XNU clonefile allows DIR and REG */
 	if (!vnode_isreg(invp))
 		return (SET_ERROR(EINVAL));
+
+	/* The synthetic .metadata_never_index has no data to clone */
+	if (zfs_neverindex_is(invp))
+		return (SET_ERROR(EPERM));
+
+	if ((error = zfs_spotlight_refuse(ap->a_dvp, cnp)) != 0)
+		return (error);
 
 	/*
 	 * It seems FreeBSD is given two vnodes to open/existing files,
@@ -5502,6 +5910,50 @@ struct vnodeopv_entry_desc zfs_ctldir_template[] = {
 };
 struct vnodeopv_desc zfs_ctldir_opv_desc =
 { &zfs_ctldirops, zfs_ctldir_template };
+
+/*
+ * The synthetic .metadata_never_index (zfs_neverindex.c). Operations not
+ * listed get ENOTSUP from vn_default_error.
+ */
+int (**zfs_neverindexops) (void *);
+struct vnodeopv_entry_desc zfs_neverindex_template[] = {
+	{&vnop_default_desc,	(VOPFUNC)vn_default_error },
+	{&vnop_open_desc,	(VOPFUNC)zfs_neverindex_vnop_open},
+	{&vnop_close_desc,	(VOPFUNC)zfs_neverindex_vnop_close},
+	{&vnop_access_desc,	(VOPFUNC)zfs_neverindex_vnop_access},
+	{&vnop_getattr_desc,	(VOPFUNC)zfs_neverindex_vnop_getattr},
+	{&vnop_setattr_desc,	(VOPFUNC)zfs_neverindex_vnop_setattr},
+	{&vnop_read_desc,	(VOPFUNC)zfs_neverindex_vnop_read},
+	{&vnop_write_desc,	(VOPFUNC)zfs_neverindex_vnop_write},
+	{&vnop_ioctl_desc,	(VOPFUNC)zfs_neverindex_vnop_ioctl},
+	{&vnop_select_desc,	(VOPFUNC)zfs_neverindex_vnop_select},
+	{&vnop_fsync_desc,	(VOPFUNC)zfs_neverindex_vnop_fsync},
+	{&vnop_inactive_desc,	(VOPFUNC)zfs_neverindex_vnop_inactive},
+	{&vnop_reclaim_desc,	(VOPFUNC)zfs_neverindex_vnop_reclaim},
+	{&vnop_pathconf_desc,	(VOPFUNC)zfs_vnop_pathconf},
+	{&vnop_pagein_desc,	(VOPFUNC)zfs_neverindex_vnop_pagein},
+	{&vnop_pageout_desc,	(VOPFUNC)zfs_neverindex_vnop_pageout},
+	{&vnop_mmap_desc,	(VOPFUNC)zfs_neverindex_vnop_mmap},
+	{&vnop_mnomap_desc,	(VOPFUNC)zfs_neverindex_vnop_mnomap},
+	{&vnop_allocate_desc,	(VOPFUNC)zfs_neverindex_vnop_allocate},
+	{&vnop_revoke_desc,	(VOPFUNC)err_revoke},
+	{&vnop_exchange_desc,	(VOPFUNC)zfs_neverindex_vnop_exchange},
+	{&vnop_getxattr_desc,	(VOPFUNC)zfs_neverindex_vnop_getxattr},
+	{&vnop_setxattr_desc,	(VOPFUNC)zfs_neverindex_vnop_setxattr},
+	{&vnop_removexattr_desc, (VOPFUNC)zfs_neverindex_vnop_removexattr},
+	{&vnop_listxattr_desc,	(VOPFUNC)zfs_neverindex_vnop_listxattr},
+#ifdef HAVE_NAMED_STREAMS
+	{&vnop_getnamedstream_desc,
+	    (VOPFUNC)zfs_neverindex_vnop_getnamedstream},
+	{&vnop_makenamedstream_desc,
+	    (VOPFUNC)zfs_neverindex_vnop_makenamedstream},
+	{&vnop_removenamedstream_desc,
+	    (VOPFUNC)zfs_neverindex_vnop_removenamedstream},
+#endif
+	{NULL, (VOPFUNC)NULL }
+};
+struct vnodeopv_desc zfs_neverindex_opv_desc =
+{ &zfs_neverindexops, zfs_neverindex_template };
 
 /*
  * Get new vnode for znode.

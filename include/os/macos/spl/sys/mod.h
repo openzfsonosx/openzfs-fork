@@ -256,6 +256,10 @@ extern "C" {
 #define sha512_param_set_args(var) \
     CTLTYPE_STRING, NULL, 0, sha512_param, "A"
 
+/* Same type and format as the SYSCTL_UINT it replaced */
+#define	param_set_disable_spotlight_args(var) \
+    CTLTYPE_UINT, &var, 0, param_set_disable_spotlight, "IU"
+
 /*
  * Too few arguments? You probably added a new MODULE_PARAM_CALL
  * but have yet to create a #define for it above, see for example

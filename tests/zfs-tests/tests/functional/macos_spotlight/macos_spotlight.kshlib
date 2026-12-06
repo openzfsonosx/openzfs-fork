@@ -1,0 +1,445 @@
+# SPDX-License-Identifier: CDDL-1.0
+#
+# This file and its contents are supplied under the terms of the
+# Common Development and Distribution License ("CDDL"), version 1.0.
+# You may only use this file in accordance with the terms of version
+# 1.0 of the CDDL.
+#
+# A full copy of the text of the CDDL should have accompanied this
+# source.  A copy of the CDDL is also available via the Internet at
+# https://opensource.org/license/CDDL-1.0.
+#
+
+#
+# Copyright (c) 2026 by Sean Doran. All rights reserved.
+#
+
+#
+# Helpers for the macOS com.apple.disable.spotlight property tests.
+#
+
+. $STF_SUITE/include/libtest.shlib
+
+export SPL_PROP=com.apple.disable.spotlight
+export SPL_FSE=.fseventsd
+export SPL_V100=.Spotlight-V100
+export SPL_NI=.metadata_never_index
+# The file id of the synthetic .metadata_never_index (ZFS_NEVERINDEX_ID)
+export SPL_NI_ID=281474976710657
+# How long a change of the property or the tunable may take to be seen
+export SPL_WAIT=5
+
+# Error texts of strerror(3) on macOS, matched by log_mustnot_expect
+export SPL_EINVAL="Invalid argument"
+export SPL_ENOENT="No such file or directory"
+export SPL_EPERM="Operation not permitted"
+export SPL_EEXIST="File exists"
+
+#
+# What the kernel does with a .fseventsd or .Spotlight-V100 that already
+# exists in the root of a dataset when the property blocks the name:
+#   hide     it is not listed and cannot be looked up (as drafted)
+#   visible  only creating the name is refused; one that exists stays usable
+# Every assertion that depends on this choice is in
+# spl_verify_existing_blocked() below.
+#
+export SPL_EXISTING_POLICY=${SPL_EXISTING_POLICY:-hide}
+
+function spl_require_macos
+{
+	is_macos || log_unsupported "com.apple.disable.spotlight is macOS only"
+}
+
+#
+# Run a command every quarter second until it succeeds or the given number
+# of seconds has passed; the last attempt's output is shown.
+#
+# $1 seconds
+# $2-$@ command
+#
+function spl_wait_for
+{
+	typeset -i tries=$(( $1 * 4 ))
+	typeset -i i=0
+	shift
+
+	while (( i < tries )); do
+		"$@" >/dev/null 2>&1 && return 0
+		sleep 0.25
+		(( i += 1 ))
+	done
+	"$@"
+}
+
+#
+# Compare two strings; fail the test with a description if they differ.
+#
+# $1 description, $2 actual, $3 expected
+#
+function spl_expect
+{
+	if [[ "$2" != "$3" ]]; then
+		log_fail "$1: got '$2', expected '$3'"
+	fi
+	log_note "$1: '$2'"
+}
+
+#
+# Whether a name is in the listing of a directory (exact, or with -i
+# without regard to case); prints nothing.
+#
+# $1 [-i], directory, name
+#
+function spl_listed
+{
+	typeset gflags="-qxF"
+
+	if [[ $1 == "-i" ]]; then
+		gflags="-qxiF"
+		shift
+	fi
+	ls -a "$1" | grep $gflags -- "$2"
+}
+
+# How many entries of a directory are called name, without regard to case
+function spl_count_listed # directory name
+{
+	ls -a "$1" | grep -cxiF -- "$2"
+}
+
+# Whether path is the synthetic .metadata_never_index
+function spl_is_synthetic # path
+{
+	[[ -f "$1" ]] && [[ "$(stat -f %i "$1")" == "$SPL_NI_ID" ]]
+}
+
+# Whether path is not the synthetic .metadata_never_index
+function spl_not_synthetic # path
+{
+	[[ ! -e "$1" ]] || [[ "$(stat -f %i "$1")" != "$SPL_NI_ID" ]]
+}
+
+#
+# The tunable value as the kernel has it now.
+#
+function spl_tunable
+{
+	sysctl -n kstat.zfs.darwin.tunable.$DISABLE_SPOTLIGHT
+}
+
+#
+# Set the tunable, failing the test if sysctl does not return within 60 s.
+#
+function spl_set_tunable # value
+{
+	log_must timeout 60 sysctl kstat.zfs.darwin.tunable.$DISABLE_SPOTLIGHT=$1
+}
+
+#
+# Save the tunable (restored by spl_restore_tunable) and set it to 0, so
+# that each dataset follows its property.  zfs-tests.sh sets it to 1 for a
+# whole run unless KEEP_SPOTLIGHT_TUNABLE=yes.
+#
+function spl_tunable_zero
+{
+	if [[ -e $TEST_BASE_DIR/tunable-DISABLE_SPOTLIGHT ]]; then
+		log_note "Saved tunable value already present; keeping it"
+	else
+		log_must save_tunable DISABLE_SPOTLIGHT
+	fi
+	spl_set_tunable 0
+}
+
+function spl_restore_tunable
+{
+	if [[ -e $TEST_BASE_DIR/tunable-DISABLE_SPOTLIGHT ]]; then
+		log_must restore_tunable DISABLE_SPOTLIGHT
+	fi
+}
+
+#
+# Whether the root directory at mountpoint mnt shows the effective mode
+# value: the synthetic file present or absent, and (only with the hide
+# policy) a blocked .fseventsd or .Spotlight-V100 not found.  Used to wait
+# for a change, as the kernel drops cached names a moment after a property
+# change.
+#
+# $1 mountpoint, $2 effective value
+#
+function spl_mode_shown
+{
+	typeset mnt=$1
+	typeset value=$2
+
+	case $value in
+	full)
+		spl_is_synthetic $mnt/$SPL_NI || return 1
+		;;
+	*)
+		spl_not_synthetic $mnt/$SPL_NI || return 1
+		;;
+	esac
+
+	[[ $SPL_EXISTING_POLICY == "hide" ]] || return 0
+
+	case $value in
+	fsevents)
+		[[ ! -e $mnt/$SPL_FSE ]]
+		;;
+	v100)
+		[[ ! -e $mnt/$SPL_V100 ]]
+		;;
+	on|full)
+		[[ ! -e $mnt/$SPL_FSE ]] && [[ ! -e $mnt/$SPL_V100 ]]
+		;;
+	esac
+}
+
+#
+# Wait until the root at mnt shows the effective mode value.
+#
+function spl_wait_mode # mountpoint value
+{
+	log_must spl_wait_for $SPL_WAIT spl_mode_shown $1 $2
+}
+
+#
+# The mode a dataset now has in effect: its property with the tunable at
+# 0; with the tunable at 2, on unless the property is full; full with any
+# other value of the tunable.
+#
+function spl_effective # dataset
+{
+	typeset tunable=$(spl_tunable)
+	typeset value=$(get_prop $SPL_PROP $1)
+
+	if [[ $tunable == "0" ]]; then
+		echo $value
+	elif [[ $tunable == "2" && $value != "full" ]]; then
+		echo on
+	else
+		echo full
+	fi
+}
+
+#
+# Set the property on a filesystem, check it reads back, and wait until its
+# root shows the effective mode.  With value "inherit" the property is
+# inherited instead.
+#
+# $1 dataset, $2 value
+#
+function spl_set
+{
+	typeset ds=$1
+	typeset value=$2
+
+	if [[ $value == "inherit" ]]; then
+		log_must zfs inherit $SPL_PROP $ds
+	else
+		log_must zfs set $SPL_PROP=$value $ds
+		spl_expect "$SPL_PROP of $ds" "$(get_prop $SPL_PROP $ds)" $value
+	fi
+	if ismounted $ds; then
+		spl_wait_mode "$(get_prop mountpoint $ds)" "$(spl_effective $ds)"
+	fi
+}
+
+#
+# Check that every way of creating name in directory dir fails with the
+# given error text, and that nothing of that name is listed afterwards.
+# Uses dir/spl.src (a file) and dir/spl.srcdir (a directory), made here.
+#
+# $1 directory, $2 name, $3 expected error text
+#
+function spl_verify_create_refused
+{
+	typeset dir=$1
+	typeset name=$2
+	typeset err=$3
+	typeset path=$dir/$name
+
+	log_must eval "echo source > $dir/spl.src"
+	log_must mkdir -p $dir/spl.srcdir
+
+	log_mustnot_expect "$err" mkdir $path
+	log_mustnot_expect "$err" touch $path
+	log_mustnot_expect "$err" ksh -c ": > $path"
+	log_mustnot_expect "$err" ln -s spl.src $path
+	log_mustnot_expect "$err" ln $dir/spl.src $path
+	log_mustnot_expect "$err" mv $dir/spl.src $path
+	log_mustnot_expect "$err" mv $dir/spl.srcdir $path
+	log_mustnot_expect "$err" cp -c $dir/spl.src $path
+
+	log_mustnot spl_listed $dir $name
+	log_must test -f $dir/spl.src
+	log_must test -d $dir/spl.srcdir
+	log_must rm -f $dir/spl.src
+	log_must rmdir $dir/spl.srcdir
+}
+
+#
+# Check that name can be created in directory dir in every way, removing
+# what each step made.
+#
+# $1 directory, $2 name
+#
+function spl_verify_create_allowed
+{
+	typeset dir=$1
+	typeset name=$2
+	typeset path=$dir/$name
+
+	log_must eval "echo source > $dir/spl.src"
+	log_must mkdir -p $dir/spl.srcdir
+
+	log_must mkdir $path
+	log_must spl_listed $dir $name
+	log_must rmdir $path
+	log_must touch $path
+	log_must rm $path
+	log_must ksh -c ": > $path"
+	log_must rm $path
+	log_must ln -s spl.src $path
+	log_must rm $path
+	log_must ln $dir/spl.src $path
+	log_must rm $path
+	log_must cp -c $dir/spl.src $path
+	log_must rm $path
+	log_must mv $dir/spl.src $path
+	log_must mv $path $dir/spl.src
+	log_must mv $dir/spl.srcdir $path
+	log_must mv $path $dir/spl.srcdir
+
+	log_must rm -f $dir/spl.src
+	log_must rmdir $dir/spl.srcdir
+}
+
+#
+# Make an existing directory name in dir, holding file "data" with the
+# given content.  mkdir -p because fseventsd may have made .fseventsd
+# itself while the dataset was not protected.
+#
+# $1 directory, $2 name, $3 content
+#
+function spl_make_existing
+{
+	log_must mkdir -p $1/$2
+	log_must eval "echo $3 > $1/$2/data"
+}
+
+#
+# Check that an existing directory name in dir is usable and holds the
+# content written by spl_make_existing.
+#
+# $1 directory, $2 name, $3 content
+#
+function spl_verify_existing_usable
+{
+	log_must spl_listed $1 $2
+	log_must test -d $1/$2
+	spl_expect "$1/$2/data" "$(cat $1/$2/data)" "$3"
+}
+
+#
+# POLICY-DEPENDENT: what an existing directory in the root looks like
+# while the property blocks its name.  All assertions that depend on
+# whether an existing .fseventsd/.Spotlight-V100 is hidden or only its
+# creation refused are here; flip SPL_EXISTING_POLICY above to change them.
+#
+# $1 directory (a dataset root)
+# $2 name to look up (may differ in case from the name on disk)
+# $3 content of data in it
+# $4 the name as it is on disk (default: $2)
+#
+function spl_verify_existing_blocked
+{
+	typeset dir=$1
+	typeset name=$2
+	typeset content=$3
+	typeset ondisk=${4:-$2}
+	typeset path=$dir/$name
+
+	case $SPL_EXISTING_POLICY in
+	hide)
+		log_mustnot spl_listed $dir $ondisk
+		log_mustnot_expect "$SPL_ENOENT" stat $path
+		log_mustnot_expect "$SPL_ENOENT" stat $path/data
+		log_mustnot_expect "$SPL_ENOENT" cat $path/data
+		log_mustnot_expect "$SPL_ENOENT" ksh -c "cd $path"
+		log_mustnot_expect "$SPL_ENOENT" ls $path
+		log_mustnot_expect "$SPL_ENOENT" touch $path/new
+		log_mustnot_expect "$SPL_ENOENT" rmdir $path
+		# The rename source is looked up for DELETE: ENOENT (mv may
+		# also report it from its own lstat first).
+		log_mustnot mv $path $dir/spl.moved
+		log_mustnot test -e $dir/spl.moved
+		# Creating it is refused, not EEXIST
+		log_mustnot_expect "$SPL_EINVAL" mkdir $path
+		log_mustnot_expect "$SPL_EINVAL" ksh -c ": > $path"
+		;;
+	visible)
+		log_must spl_listed $dir $ondisk
+		log_must test -d $path
+		spl_expect "$path/data" "$(cat $path/data)" "$content"
+		log_mustnot rmdir $path
+		# Creating the name is still refused with EINVAL, not EEXIST
+		log_mustnot_expect "$SPL_EINVAL" mkdir $path
+		;;
+	*)
+		log_fail "Unknown SPL_EXISTING_POLICY '$SPL_EXISTING_POLICY'"
+		;;
+	esac
+}
+
+#
+# Check the attributes of the synthetic .metadata_never_index at path.
+#
+function spl_verify_synthetic_attrs # path
+{
+	typeset f=$1
+
+	log_must test -f $f
+	spl_expect "$f type" "$(stat -f %HT $f)" "Regular File"
+	spl_expect "$f mode" "$(stat -f %Lp $f)" "444"
+	spl_expect "$f uid" "$(stat -f %u $f)" "0"
+	spl_expect "$f gid" "$(stat -f %g $f)" "0"
+	spl_expect "$f size" "$(stat -f %z $f)" "0"
+	spl_expect "$f flags" "$(stat -f %Sf $f)" "schg"
+	spl_expect "$f links" "$(stat -f %l $f)" "1"
+	spl_expect "$f inode" "$(stat -f %i $f)" "$SPL_NI_ID"
+	log_must cat $f
+	spl_expect "$f content" "$(cat $f | wc -c | tr -d ' ')" "0"
+}
+
+#
+# Remove what the tests may have left in the root of a dataset: switch the
+# property off so that the names can be reached, remove them, then put the
+# given value (or inherit) back.
+#
+# $1 dataset, $2 value or "inherit" to finish with
+#
+function spl_clean_root
+{
+	typeset ds=$1
+	typeset finish=$2
+	typeset mnt
+
+	datasetexists $ds || return 0
+	ismounted $ds || return 0
+	mnt=$(get_prop mountpoint $ds)
+
+	# A test that saved the tunable owns it until spl_restore_tunable
+	if [[ -e $TEST_BASE_DIR/tunable-DISABLE_SPOTLIGHT ]]; then
+		sysctl kstat.zfs.darwin.tunable.$DISABLE_SPOTLIGHT=0 >/dev/null
+	fi
+	zfs set $SPL_PROP=off $ds
+	spl_wait_for $SPL_WAIT spl_not_synthetic $mnt/$SPL_NI
+	rm -rf $mnt/$SPL_FSE $mnt/$SPL_V100 $mnt/$SPL_NI \
+	    $mnt/spl.src $mnt/spl.srcdir $mnt/spl.moved $mnt/spl.sub
+	if [[ $finish == "inherit" ]]; then
+		zfs inherit $SPL_PROP $ds
+	else
+		zfs set $SPL_PROP=$finish $ds
+	fi
+}

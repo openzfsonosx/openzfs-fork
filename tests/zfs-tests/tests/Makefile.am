@@ -351,6 +351,7 @@ nobase_dist_datadir_zfs_tests_tests_DATA += \
 	functional/io/io.cfg \
 	functional/l2arc/l2arc.cfg \
 	functional/largest_pool/largest_pool.cfg \
+	functional/macos_spotlight/macos_spotlight.kshlib \
 	functional/migration/migration.cfg \
 	functional/migration/migration.kshlib \
 	functional/mmap/mmap.cfg \
@@ -1923,6 +1924,17 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/log_spacemap/log_spacemap_flushall.ksh \
 	functional/log_spacemap/log_spacemap_import_logs.ksh \
 	functional/log_spacemap/log_spacemap_verify_weight.ksh \
+	functional/macos_spotlight/cleanup.ksh \
+	functional/macos_spotlight/macos_spotlight_001_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_002_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_003_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_004_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_005_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_006_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_007_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_008_pos.ksh \
+	functional/macos_spotlight/macos_spotlight_009_pos.ksh \
+	functional/macos_spotlight/setup.ksh \
 	functional/migration/cleanup.ksh \
 	functional/migration/migration_001_pos.ksh \
 	functional/migration/migration_002_pos.ksh \

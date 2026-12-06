@@ -220,6 +220,7 @@ zfs_SOURCES = \
 	../../../zfs/zfs_ioctl.c \
 	zfs_ioctl_os.c \
 	../../../zfs/zfs_log.c \
+	zfs_neverindex.c \
 	../../../zfs/zfs_onexit.c \
 	zfs_osx.cpp \
 	../../../zfs/zfs_quota.c \

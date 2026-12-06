@@ -298,6 +298,7 @@ zfs_os_SRCS = \
 	%D%/zfs/zfs_file_os.c \
 	%D%/zfs/zfs_fuid_os.c \
 	%D%/zfs/zfs_ioctl_os.c \
+	%D%/zfs/zfs_neverindex.c \
 	%D%/zfs/zfs_osx.cpp \
 	%D%/zfs/zfs_racct.c \
 	%D%/zfs/zfs_vfsops.c \
