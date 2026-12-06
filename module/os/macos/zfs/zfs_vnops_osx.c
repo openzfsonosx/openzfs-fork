@@ -1227,8 +1227,8 @@ transfer_out:
 			struct vfsstatfs *vfsp;
 			/* Caller must be owner of file system. */
 			vfsp = vfs_statfs(zfsvfs->z_vfs);
-			if ((kauth_cred_getuid(cr) == 0) &&
-				kauth_cred_getuid(cr) != vfsp->f_owner) {
+			if (!kauth_cred_issuser(cr) &&
+			    kauth_cred_getuid(cr) != vfsp->f_owner) {
 				error = EACCES;
 				goto out;
 			}
@@ -1257,51 +1257,43 @@ transfer_out:
 			rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
 			findnode = avl_find(&zfsvfs->z_hardlinks_linkid,
 			    searchnode, &loc);
-			kmem_free(searchnode, sizeof (hardlinks_t));
 
 			if (!findnode) {
 				rw_exit(&zfsvfs->z_hardlinks_lock);
+				kmem_free(searchnode, sizeof (hardlinks_t));
 				*(uint32_t *)ap->a_data = 0;
 				dprintf("ZFS: HFS_NEXT_LINK/HFS_PREV_LINK %u "
 				    "not found\n", linkfileid);
 				goto out;
 			}
 
-			if (ap->a_command != HFS_NEXT_LINK) {
+			/*
+			 * The tree is sorted on linkid: the next (previous)
+			 * link of the file is the nearest entry above (below)
+			 * with the same fileid. Both forms of the command
+			 * reach here, with and without the size bits.
+			 */
+			boolean_t next = (ap->a_command == HFS_NEXT_LINK ||
+			    ap->a_command == HFSIOC_NEXT_LINK);
 
-				while ((sibling =
-				    AVL_NEXT(&zfsvfs->z_hardlinks_linkid,
-				    findnode)) != NULL) {
-					if (findnode->hl_fileid ==
-					    sibling->hl_fileid)
-						break;
-				}
-
-			} else {
-
-				while ((sibling =
-				    AVL_PREV(&zfsvfs->z_hardlinks_linkid,
-				    findnode)) != NULL) {
-					if (findnode->hl_fileid ==
-					    sibling->hl_fileid)
-						break;
-				}
-
+			for (sibling = next ?
+			    AVL_NEXT(&zfsvfs->z_hardlinks_linkid, findnode) :
+			    AVL_PREV(&zfsvfs->z_hardlinks_linkid, findnode);
+			    sibling != NULL; sibling = next ?
+			    AVL_NEXT(&zfsvfs->z_hardlinks_linkid, sibling) :
+			    AVL_PREV(&zfsvfs->z_hardlinks_linkid, sibling)) {
+				if (findnode->hl_fileid == sibling->hl_fileid)
+					break;
 			}
+			/* The entry is only ours while the lock is held */
+			linkfileid = sibling != NULL ? sibling->hl_linkid : 0;
 			rw_exit(&zfsvfs->z_hardlinks_lock);
+			kmem_free(searchnode, sizeof (hardlinks_t));
 
-			dprintf("ZFS: HFS_%s_LINK %u sibling %u\n",
-			    (ap->a_command != HFS_NEXT_LINK) ? "NEXT" : "PREV",
-			    linkfileid,
-			    sibling ? sibling->hl_linkid : 0);
+			dprintf("ZFS: HFS_%s_LINK sibling %u\n",
+			    next ? "NEXT" : "PREV", linkfileid);
 
-			// Did we get a new node?
-			if (sibling == NULL) {
-				*(uint32_t *)ap->a_data = 0;
-				goto out;
-			}
-
-			*(uint32_t *)ap->a_data = sibling->hl_linkid;
+			*(uint32_t *)ap->a_data = linkfileid;
 			error = 0;
 		}
 			break;
