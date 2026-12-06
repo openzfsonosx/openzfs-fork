@@ -795,6 +795,19 @@ if [ "$UNAME" = "Darwin" ]; then
 	# BigSur gets even harder.
 	sudo /sbin/mount -uw /
 	export SHELL=ksh
+	# fio keeps its per-job state in System V shared memory, one
+	# segment for every 8 jobs.  The macOS defaults (4 MiB in all,
+	# 8 segments per process) stop it above 16 jobs with "failed to
+	# setup shm segment" (no_space/enospc_rm runs 200).  Raise the
+	# limits that are too low; they last until the next boot.
+	for _shm in shmmax=67108864 shmall=16384 shmseg=64; do
+		_cur=$(sysctl -n "kern.sysv.${_shm%%=*}" 2>/dev/null)
+		if [ -n "$_cur" ] && [ "$_cur" -lt "${_shm##*=}" ]; then
+			sudo sysctl "kern.sysv.$_shm" >/dev/null ||
+			    echo "Failed to set kern.sysv.$_shm"
+		fi
+	done
+	unset _shm _cur
 	# We can guess common pool names used by the testers,
 	# and add to synthetic
 	if [ ! -f "/etc/synthetic.d/zfs-tests" ]; then
