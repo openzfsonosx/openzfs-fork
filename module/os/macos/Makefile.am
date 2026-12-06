@@ -303,6 +303,7 @@ zfs_os_SRCS = \
 	%D%/zfs/zfs_vfsops.c \
 	%D%/zfs/zfs_vnops_os.c \
 	%D%/zfs/zfs_vnops_osx.c \
+	%D%/zfs/zfs_vnops_osx_bulkaccess.c \
 	%D%/zfs/zfs_vnops_osx_lib.c \
 	%D%/zfs/zfs_vnops_osx_xattr.c \
 	%D%/zfs/zfs_znode_os.c \

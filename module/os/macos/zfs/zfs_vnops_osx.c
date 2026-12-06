@@ -996,8 +996,16 @@ zfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 			/* Required by Spotlight search */
 			break;
 		case HFS_EXT_BULKACCESS_FSCTL:
-			dprintf("%s HFS_EXT_BULKACCESS_FSCTL\n", __func__);
-			/* Required by Spotlight search */
+		case HFSIOC_EXT_BULKACCESS32:
+		case HFSIOC_EXT_BULKACCESS64:
+			/* Spotlight filters search results with this on HFS+ */
+			error = zfs_bulkaccess_hfs(ap->a_vp, ap->a_command,
+			    ap->a_data, ap->a_context);
+			break;
+		case ZFS_APFSIOC_BULKACCESS:
+			/* ... and with this on APFS and on "zfs" volumes */
+			error = zfs_bulkaccess_apfs(ap->a_vp, ap->a_data,
+			    ap->a_context);
 			break;
 
 #ifdef FSIOC_FIOSEEKHOLE

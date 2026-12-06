@@ -138,6 +138,16 @@ struct user64_ext_access_t {
 
 #define	HFSIOC_EXT_BULKACCESS _IOW('h', 15, struct user32_ext_access_t)
 #define	HFS_EXT_BULKACCESS_FSCTL IOCBASECMD(HFSIOC_EXT_BULKACCESS)
+/*
+ * fsctl(2) passes the full command to VNOP_IOCTL, so the size bits say
+ * which layout the caller used: 0x8020680f from a 32-bit process and
+ * 0x8038680f from a 64-bit one (seen from mds). Names as in hfs_fsctl.h.
+ * HFSIOC_EXT_BULKACCESS above has the same value as the 32-bit form.
+ */
+#define	HFSIOC_EXT_BULKACCESS32 _IOW('h', 15, struct user32_ext_access_t)
+#define	HFSIOC_EXT_BULKACCESS64 _IOW('h', 15, struct user64_ext_access_t)
+/* hfs_readwrite.c PARENT_IDS_FLAG: the ids are directories, no item check */
+#define	HFS_BULKACCESS_PARENT_IDS_FLAG	0x100
 
 #define	HFSIOC_MARK_BOOT_CORRUPT _IO('h', 16)
 #define	HFS_MARK_BOOT_CORRUPT IOCBASECMD(HFSIOC_MARK_BOOT_CORRUPT)
