@@ -2289,6 +2289,51 @@ zfsvfs_teardown(zfsvfs_t *zfsvfs, boolean_t unmounting)
 	return (0);
 }
 
+/*
+ * Whether the dataset has changed since its most recent snapshot (always
+ * true when it has none).
+ *
+ * The last-unmount time kept for Spotlight is itself a change to the
+ * dataset. Storing it at the unmount of a dataset that is otherwise
+ * identical to its latest snapshot would make the next incremental
+ * "zfs receive" fail with "destination has been modified since most
+ * recent snapshot" after nothing more than an export or a reboot, so
+ * the caller leaves the stored time alone in that case: nothing has
+ * changed since the time already stored.
+ */
+static boolean_t
+zfs_unmount_modified_since_snap(zfsvfs_t *zfsvfs)
+{
+	objset_t *os = zfsvfs->z_os;
+	dsl_dataset_t *ds = dmu_objset_ds(os);
+	dsl_pool_t *dp = dmu_objset_pool(os);
+	boolean_t modified;
+
+	/*
+	 * dsl_dataset_modified_since_snap() looks at what is on disk, so
+	 * changes that are still on their way there have to arrive first.
+	 */
+	for (int t = 0; t < TXG_SIZE; t++) {
+		if (dmu_objset_is_dirty(os, t)) {
+			txg_wait_synced(dp, 0);
+			break;
+		}
+	}
+
+	/*
+	 * A dataset with no snapshot of its own and no origin has the
+	 * pool's $ORIGIN snapshot as ds_prev, whose objset must not be
+	 * opened.
+	 */
+	dsl_pool_config_enter(dp, FTAG);
+	modified = (ds->ds_prev == NULL ||
+	    ds->ds_prev == dp->dp_origin_snap ||
+	    dsl_dataset_modified_since_snap(ds, ds->ds_prev));
+	dsl_pool_config_exit(dp, FTAG);
+
+	return (modified);
+}
+
 int
 zfs_vfs_unmount(struct mount *mp, int mntflags, vfs_context_t context)
 {
@@ -2392,7 +2437,8 @@ zfs_vfs_unmount(struct mount *mp, int mntflags, vfs_context_t context)
 
 	if (!vfs_isrdonly(zfsvfs->z_vfs) &&
 	    spa_writeable(dmu_objset_spa(zfsvfs->z_os)) &&
-	    !(mntflags & MNT_FORCE)) {
+	    !(mntflags & MNT_FORCE) &&
+	    zfs_unmount_modified_since_snap(zfsvfs)) {
 		/* Update the last-unmount time for Spotlight's next mount */
 		timestruc_t  now;
 		dmu_tx_t *tx;
