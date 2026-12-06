@@ -1914,8 +1914,12 @@ handle_check_media_iokit(struct ldi_handle *lhp, int *status)
 
 	LH_MEDIA(lhp)->release();
 
-	/* Success */
-	*status = 0;
+	/*
+	 * Success: the media is present. The caller of DKIOCSTATE,
+	 * vdev_disk_io_done(), treats any state other than DKIO_INSERTED as
+	 * a removed device.
+	 */
+	*status = DKIO_INSERTED;
 	return (0);
 }
 
