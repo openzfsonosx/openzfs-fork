@@ -66,6 +66,31 @@
 #include <sys/xattr.h>
 
 
+/* zfs_iter_f: stop at the first snapshot */
+static int
+zfs_mount_has_snapshot_cb(zfs_handle_t *zhp, void *data)
+{
+	(void) data;
+	zfs_close(zhp);
+	return (1);
+}
+
+/*
+ * Writing the volume icon modifies the file system. Once it has a
+ * snapshot that breaks the next incremental receive into it ("destination
+ * has been modified since most recent snapshot"), as happens to a file
+ * system that was itself just received, so leave such a file system as it
+ * is.
+ */
+static boolean_t
+zfs_mount_has_snapshot(zfs_handle_t *zhp)
+{
+	if (zfs_get_type(zhp) != ZFS_TYPE_FILESYSTEM)
+		return (B_TRUE);
+	return (zfs_iter_snapshots_v2(zhp, ZFS_ITER_SIMPLE,
+	    zfs_mount_has_snapshot_cb, NULL, 0, 0) != 0);
+}
+
 /*
  * On OSX we can set the icon to an Open ZFS specific one, just to be extra
  * shiny
@@ -525,10 +550,12 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 	rv = mount(fstype, rpath ? rpath : dir, mflag, &mnt_args);
 
 	/* Check if we need to create/update icon */
-	if (rv == 0)
-		zfs_mount_seticon(dir);
-	else
+	if (rv == 0) {
+		if (!zfs_mount_has_snapshot(zhp))
+			zfs_mount_seticon(dir);
+	} else {
 		rv = errno;
+	}
 
 	/* 1.9.4 did not have projectquotas, check if user should upgrade */
 	if (rv == EIO)
