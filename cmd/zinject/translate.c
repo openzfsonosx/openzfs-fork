@@ -163,6 +163,18 @@ parse_pathname(const char *inpath, char *dataset, char *relpath,
 		return (-1);
 	}
 
+#ifdef __APPLE__
+	/*
+	 * The kext reports object ids 0-15 as 2^64-16 .. 2^64-1 (see
+	 * INO_ZFSTOXNU() in zfs_context_os.h), and the first file created
+	 * in a new dataset is commonly object 2.  Map such a number back
+	 * to the object id.  The root directory is reported as 2 whatever
+	 * its object id; that is not undone here.
+	 */
+	if ((uint64_t)statbuf->st_ino >= (uint64_t)-16)
+		statbuf->st_ino -= (uint64_t)-16;
+#endif
+
 	if (strcmp(mp.mnt_fstype, MNTTYPE_ZFS) != 0) {
 		(void) fprintf(stderr, "invalid path '%s': not a ZFS "
 		    "filesystem\n", fullpath);
