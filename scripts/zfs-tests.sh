@@ -44,6 +44,9 @@ ZFS_DMESG="$STF_SUITE/callbacks/zfs_dmesg.ksh"
 UNAME=$(uname)
 RERUN=""
 KMEMLEAK=""
+KEEP_VDEV_FILE_TUNABLE=${KEEP_VDEV_FILE_TUNABLE:-no}
+VDEV_FILE_TUNABLE="kstat.zfs.darwin.tunable.zfs_vdev.file.close_on_unmount"
+VDEV_FILE_TUNABLE_SAVED=""
 
 # Override some defaults if on FreeBSD
 if [ "$UNAME" = "FreeBSD" ] ; then
@@ -117,11 +120,28 @@ cleanup_linux_loopback() {
 }
 
 #
+# Put back the value of the macOS vdev_file close_on_unmount tunable that
+# was saved at the start of the run.  Runs whether or not '-k' was given,
+# and only once (fail() calls cleanup() before the EXIT trap does).
+#
+restore_macos_vdev_file_tunable() {
+	if [ -n "$VDEV_FILE_TUNABLE_SAVED" ]; then
+		sudo sysctl "$VDEV_FILE_TUNABLE=$VDEV_FILE_TUNABLE_SAVED" \
+		    >/dev/null || echo "Failed to restore $VDEV_FILE_TUNABLE"
+		VDEV_FILE_TUNABLE_SAVED=""
+	fi
+}
+
+#
 # Attempt to remove loopback devices and files which where created earlier
 # by this script to run the test framework.  The '-k' option may be passed
 # to the script to suppress cleanup for debugging purposes.
 #
 cleanup() {
+	if [ "$UNAME" = "Darwin" ] ; then
+		restore_macos_vdev_file_tunable
+	fi
+
 	if [ "$CLEANUP" = "no" ]; then
 		return 0
 	fi
@@ -557,6 +577,13 @@ OPTIONS:
 		     runners.
 	-u USER     Run single test as USER (default: root)
 
+ENVIRONMENT:
+	KEEP_VDEV_FILE_TUNABLE=yes
+	            macOS only: leave the vdev_file close_on_unmount tunable
+	            as it is.  By default it is set to 0 for the run (file
+	            vdevs stay open across dataset unmounts) and restored
+	            on exit.
+
 EXAMPLES:
 # Run the default ${DEFAULT_RUNFILES//\.run/} suite of tests and output the configuration used.
 $0 -v
@@ -836,6 +863,31 @@ else
 fi
 
 #
+# On macOS the kext closes the backing file of every file vdev of a pool
+# when one of the pool's datasets is unmounted, and reopens it by path at
+# the next I/O (close_on_unmount, so that a reboot does not hang on a
+# file system a pool still holds open).  Tests that unlink or replace a
+# vdev's file while the pool is imported rely on the file staying open,
+# as it does on Linux and FreeBSD: with the file closed the reopen
+# fails, the pool suspends, and the export that follows blocks
+# diskarbitrationd in the unmount for the rest of the run
+# (zpool_import_missing_001_pos).  Keep the files open for the run.
+# The old value is restored on exit.  KEEP_VDEV_FILE_TUNABLE=yes leaves
+# the tunable as it is.
+#
+if [ "$UNAME" = "Darwin" ] && [ "$KEEP_VDEV_FILE_TUNABLE" != "yes" ]; then
+	_saved=$(sysctl -n "$VDEV_FILE_TUNABLE" 2>/dev/null)
+	if [ -z "$_saved" ]; then
+		echo "$PROG: $VDEV_FILE_TUNABLE not found; not set"
+	elif sudo sysctl "$VDEV_FILE_TUNABLE=0" >/dev/null; then
+		VDEV_FILE_TUNABLE_SAVED="$_saved"
+	else
+		fail "Couldn't set $VDEV_FILE_TUNABLE=0"
+	fi
+	unset _saved
+fi
+
+#
 # Attempt to cleanup all previous state for a new test run.
 #
 if [ "$CLEANUPALL" = "yes" ]; then
@@ -993,6 +1045,7 @@ msg "ITERATIONS:      $ITERATIONS"
 msg "TAGS:            $TAGS"
 msg "STACK_TRACER:    $STACK_TRACER"
 msg "Keep pool(s):    $KEEP"
+msg "Keep vdev_file tunable: $KEEP_VDEV_FILE_TUNABLE"
 msg "Missing util(s): $STF_MISSING_BIN"
 msg ""
 
