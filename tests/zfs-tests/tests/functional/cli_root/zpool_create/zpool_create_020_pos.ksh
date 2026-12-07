@@ -38,7 +38,7 @@
 function cleanup
 {
 	poolexists $TESTPOOL && destroy_pool $TESTPOOL
-	rm -rf /${TESTPOOL}.root
+	rm -rf $TEST_BASE_DIR/${TESTPOOL}.root
 	rm -f $values
 }
 
@@ -49,9 +49,9 @@ log_assert "zpool create -R works as expected"
 typeset values=$TEST_BASE_DIR/values.$$
 
 log_must rm -f /etc/zfs/zpool.cache
-log_must rm -rf /${TESTPOOL}.root
-log_must zpool create -R /${TESTPOOL}.root $TESTPOOL $DISK0
-if [ ! -d /${TESTPOOL}.root ]
+log_must rm -rf $TEST_BASE_DIR/${TESTPOOL}.root
+log_must zpool create -R $TEST_BASE_DIR/${TESTPOOL}.root $TESTPOOL $DISK0
+if [ ! -d $TEST_BASE_DIR/${TESTPOOL}.root ]
 then
 	log_fail "Mountpoint was not created when using zpool with -R flag!"
 fi
@@ -59,7 +59,7 @@ fi
 FS=$(zfs list $TESTPOOL)
 if [ -z "$FS" ]
 then
-	log_fail "Mounted filesystem at /${TESTPOOL}.root isn't ZFS!"
+	log_fail "Mounted filesystem at $TEST_BASE_DIR/${TESTPOOL}.root isn't ZFS!"
 fi
 
 log_must zpool get all $TESTPOOL
@@ -69,7 +69,7 @@ zpool get all $TESTPOOL > $values
 log_must grep -q "$TESTPOOL[ ]*cachefile[ ]*none" $values
 
 # check that the root = /mountpoint property is set correctly
-log_must grep -q "$TESTPOOL[ ]*altroot[ ]*/${TESTPOOL}.root" $values
+log_must grep -q "$TESTPOOL[ ]*altroot[ ]*$TEST_BASE_DIR/${TESTPOOL}.root" $values
 
 rm $values
 
