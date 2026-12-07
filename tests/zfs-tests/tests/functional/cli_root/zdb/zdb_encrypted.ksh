@@ -52,7 +52,7 @@ log_must eval "echo $PASSPHRASE | zfs create -o mountpoint=$TESTDIR2" \
 
 echo 'my great encrypted text' > $file
 
-typeset -i obj=$(ls -i $file | cut -d' ' -f1)
+typeset -i obj=$(get_objnum $file)
 typeset -i size=$(wc -c < $file)
 
 log_note "test file $file is objid $obj, size $size"
