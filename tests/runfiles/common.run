@@ -455,7 +455,7 @@ tests = ['zpool_create_001_pos', 'zpool_create_002_pos',
     'zpool_create_012_neg', 'zpool_create_014_neg', 'zpool_create_015_neg',
     'zpool_create_017_neg', 'zpool_create_018_pos', 'zpool_create_019_pos',
     'zpool_create_020_pos', 'zpool_create_021_pos', 'zpool_create_022_pos',
-    'zpool_create_023_neg', 'zpool_create_024_pos',
+    'zpool_create_023_neg',
     'zpool_create_anyraid_001_pos', 'zpool_create_anyraid_002_pos',
     'zpool_create_anyraid_003_pos', 'zpool_create_anyraid_004_pos',
     'zpool_create_anyraid_005_neg', 'zpool_create_encrypted',
@@ -469,6 +469,13 @@ tests = ['zpool_create_001_pos', 'zpool_create_002_pos',
     'zpool_create_features_007_pos', 'zpool_create_features_008_pos',
     'zpool_create_features_009_pos', 'create-o_ashift',
     'zpool_create_tempname', 'zpool_create_errinfo_001_neg', 'zpool_create_dryrun_output']
+tags = ['functional', 'cli_root', 'zpool_create']
+
+# 128 workers each create, mount and destroy a pool five times.  On macOS
+# a mount takes long enough that this needs more than the default limit.
+[tests/functional/cli_root/zpool_create:stress]
+tests = ['zpool_create_024_pos']
+timeout = 900
 tags = ['functional', 'cli_root', 'zpool_create']
 
 [tests/functional/cli_root/zpool_destroy]
