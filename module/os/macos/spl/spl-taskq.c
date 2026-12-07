@@ -2254,9 +2254,12 @@ taskq_d_thread(taskq_ent_t *tqe)
 			ASSERT(!IS_EMPTY(bucket->tqbucket_freelist));
 			/*
 			 * taskq_wait() waits for nalloc to drop to zero on
-			 * tqbucket_cv.
+			 * tqbucket_cv.  Several threads can be waiting
+			 * (taskq_wait() callers, and taskq_destroy() for
+			 * nfree), so wake them all: cv_signal() would leave
+			 * the others asleep with their condition true.
 			 */
-			cv_signal(&bucket->tqbucket_cv);
+			cv_broadcast(&bucket->tqbucket_cv);
 		}
 
 		/*
@@ -2314,7 +2317,7 @@ taskq_d_thread(taskq_ent_t *tqe)
 			bucket->tqbucket_nfree--;
 
 			TQ_STAT(bucket, tqs_tdeaths);
-			cv_signal(&bucket->tqbucket_cv);
+			cv_broadcast(&bucket->tqbucket_cv);
 			tqe->tqent_thread = NULL;
 			mutex_enter(&tq->tq_lock);
 			tq->tq_tdeaths++;
