@@ -87,7 +87,7 @@ else
 	"atime"		"/atime/"	"noatime"	"/noatime/"
 fi
 
-tmpmnt=/tmpmnt.$$
+tmpmnt=$TEST_BASE_DIR/tmpmnt.$$
 [[ -d $tmpmnt ]] && rm -rf $tmpmnt
 testfs=$TESTPOOL/$TESTFS.$$
 log_must mkdir $tmpmnt

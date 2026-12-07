@@ -55,7 +55,8 @@ typeset -i i=0;
 while [ $i -lt "${#pools[@]}" ]
 do
 	POOL=${pools[$i]}
-	log_must zpool create $POOL $TESTDIR/bootfs_003.$$.dat
+	log_must zpool create -m $TEST_BASE_DIR/$POOL $POOL \
+	    $TESTDIR/bootfs_003.$$.dat
 	log_must zfs create $POOL/$TESTFS
 
 	log_must zpool set bootfs=$POOL/$TESTFS $POOL

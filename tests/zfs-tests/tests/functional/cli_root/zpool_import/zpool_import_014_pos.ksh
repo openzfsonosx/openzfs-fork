@@ -71,7 +71,7 @@ log_onexit cleanup
 
 poolA=poolA.$$; poolB=poolB.$$;
 
-log_must zpool create $poolA $VDEV0
+log_must zpool create -m $TEST_BASE_DIR/$poolA $poolA $VDEV0
 log_must zpool export $poolA
 
 log_must zpool import -t $poolA $poolB -d $DEVICE_DIR
