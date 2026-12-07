@@ -133,13 +133,19 @@ spl_wdlist_check(void *ignored)
 		    &ts);
 
 		/*
-		 * this assertion will fail deliberately (0 == 35)
-		 * when this thread is woken up by
-		 * spl_mutex_subsystem_fini(), but it's also good to
-		 * know if anything other than EAGAIN is seen before
-		 * then, for now.  (this *is* SPL_DEBUG_MUTEX after all :-) )
+		 * spl_mutex_subsystem_fini() sets wdlist_exit and wakes
+		 * this thread, and msleep() then returns 0: that is the
+		 * normal way out.  Any other result than a timeout is
+		 * unexpected but harmless (the list is walked early), so
+		 * it is logged, not asserted: an assertion here panics
+		 * every unload of a kext built with --enable-assert-panic.
 		 */
-		ASSERT3S(msleep_result, ==, EAGAIN);
+		if (wdlist_exit)
+			break;
+		if (msleep_result != EAGAIN)
+			printf("SPL: %s:%d: mutex watchdog woken early, "
+			    "msleep returned %d\n", __func__, __LINE__,
+			    msleep_result);
 
 		spl_data_barrier();
 
