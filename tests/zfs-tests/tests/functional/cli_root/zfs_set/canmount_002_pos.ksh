@@ -89,7 +89,7 @@ log_onexit cleanup
 set -A old_mnt
 set -A old_canmount
 set -A old_sharenfs
-typeset tmpmnt=/tmpmount$$
+typeset tmpmnt=$TEST_BASE_DIR/tmpmount$$
 typeset ds
 
 log_must zfs snapshot $TESTPOOL/$TESTFS@$TESTSNAP

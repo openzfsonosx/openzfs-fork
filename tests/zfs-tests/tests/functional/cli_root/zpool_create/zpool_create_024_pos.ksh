@@ -78,7 +78,8 @@ function zpool_stress
 		((j = j + 1))
 		sleep 1
 
-		zpool create $pool $vdev0 $vdev1 || return 1
+		zpool create -m $TEST_BASE_DIR/$pool $pool \
+		    $vdev0 $vdev1 || return 1
 
 		# The 'zfs destroy' command is retried because it can
 		# transiently return EBUSY when blkid is concurrently

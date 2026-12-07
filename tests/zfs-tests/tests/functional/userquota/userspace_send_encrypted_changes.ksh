@@ -176,7 +176,7 @@ function test_send
 
 truncate -s 1g $FILEDEV
 log_must zpool create -O compression=off -o feature@encryption=enabled \
-	$POOLNAME $FILEDEV
+	-m $TEST_BASE_DIR/$POOLNAME $POOLNAME $FILEDEV
 
 test_send "-w"
 test_send ""

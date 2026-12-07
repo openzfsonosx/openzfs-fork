@@ -62,23 +62,25 @@ log_onexit cleanup
 
 poolA=poolA.$$; poolB=poolB.$$; poolC=poolC.$$; poolD=poolD.$$; poolE=poolE.$$; poolF=poolF.$$;
 
-log_must zpool create $poolA mirror $VDEV0 $VDEV1 $VDEV2 $VDEV3 $VDEV4
+log_must zpool create -m $TEST_BASE_DIR/$poolA $poolA \
+    mirror $VDEV0 $VDEV1 $VDEV2 $VDEV3 $VDEV4
 log_must zpool destroy $poolA
 
-log_must zpool create $poolB $VDEV1
+log_must zpool create -m $TEST_BASE_DIR/$poolB $poolB $VDEV1
 log_must zpool destroy $poolB
 
-log_must zpool create $poolC draid2 $VDEV2 $VDEV3 $VDEV4 $VDEV5
+log_must zpool create -m $TEST_BASE_DIR/$poolC $poolC \
+    draid2 $VDEV2 $VDEV3 $VDEV4 $VDEV5
 log_must zpool destroy $poolC
 
-log_must zpool create $poolD raidz $VDEV3 $VDEV4
+log_must zpool create -m $TEST_BASE_DIR/$poolD $poolD raidz $VDEV3 $VDEV4
 log_must zpool destroy $poolD
 
-log_must zpool create $poolE $VDEV4
+log_must zpool create -m $TEST_BASE_DIR/$poolE $poolE $VDEV4
 log_must zpool destroy $poolE
 
 truncate -s 24G $VDEV6
-log_must zpool create $poolF anymirror0 $VDEV6
+log_must zpool create -m $TEST_BASE_DIR/$poolF $poolF anymirror0 $VDEV6
 log_must zpool destroy $poolF
 
 log_must zpool import -d $DEVICE_DIR -D -f -a

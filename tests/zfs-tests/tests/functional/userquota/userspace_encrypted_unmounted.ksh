@@ -45,7 +45,7 @@ log_assert "Space reports and user quotas work on an unmounted encrypted" \
 # 1.
 log_must mkdir -p $FILEDIR
 log_must truncate -s $SPA_MINDEVSIZE $FILEDIR/dev
-log_must zpool create $POOLNAME $FILEDIR/dev
+log_must zpool create -m $TEST_BASE_DIR/$POOLNAME $POOLNAME $FILEDIR/dev
 log_must eval "echo 'password' | zfs create -o encryption=on" \
 	"-o keyformat=passphrase -o keylocation=prompt $ENC_FS"
 mkmount_writable $ENC_FS

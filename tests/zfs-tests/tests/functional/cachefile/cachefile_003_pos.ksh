@@ -35,7 +35,7 @@
 #
 #
 
-TESTDIR=/altdir.$$
+TESTDIR=$TEST_BASE_DIR/altdir.$$
 
 function cleanup
 {
