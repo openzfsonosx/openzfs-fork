@@ -3369,6 +3369,22 @@ function get_objnum
 	else
 		objnum=$(stat -c %i $pathname)
 	fi
+	if is_macos; then
+		#
+		# The kext reports object ids 0-15 as 2^64-16 .. 2^64-1
+		# (INO_ZFSTOXNU), and the first file created in a new
+		# dataset is commonly object 2.  Map such a number back,
+		# as text: it does not fit ksh integer arithmetic.  (The
+		# root directory is reported as 2 whatever its object id;
+		# that cannot be undone here.)
+		#
+		case $objnum in
+		1844674407370955160[0-9]|1844674407370955161[0-5])
+			objnum=${objnum#184467440737095516}
+			objnum=${objnum#0}
+			;;
+		esac
+	fi
 	echo $objnum
 }
 
