@@ -55,6 +55,7 @@ jobs:
       run: |
         make -j"$(nproc)" unit
     - name: Crypto regression tests
+      if: steps.reuse.outputs.url == ''
       run: |
         make -j$(nproc) tests/zfs-tests/cmd/crypto_test
         tests/zfs-tests/cmd/crypto_test -c tests/zfs-tests/tests/functional/crypto/aes_gcm_test.txt
