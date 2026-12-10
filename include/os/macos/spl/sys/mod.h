@@ -260,6 +260,9 @@ extern "C" {
 #define	param_set_disable_spotlight_args(var) \
     CTLTYPE_UINT, &var, 0, param_set_disable_spotlight, "IU"
 
+#define	param_set_auto_snapshot_hold_args(var) \
+    CTLTYPE_UINT, &var, 0, param_set_auto_snapshot_hold, "IU"
+
 /*
  * Too few arguments? You probably added a new MODULE_PARAM_CALL
  * but have yet to create a #define for it above, see for example

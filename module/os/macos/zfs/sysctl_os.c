@@ -869,6 +869,8 @@ extern int zfs_vnop_force_formd_normalized_output;
 extern int zfs_expire_snapshot;
 extern int zfs_admin_snapshot;
 extern int zfs_auto_snapshot;
+extern void zfsctl_automount_hold(pid_t, boolean_t);
+extern uint_t zfsctl_automount_holds(void);
 
 extern unsigned int zfs_disable_spotlight;
 extern unsigned int zfs_disable_trashes;
@@ -902,6 +904,27 @@ param_set_disable_spotlight(ZFS_MODULE_PARAM_ARGS)
 	if (zfs_spotlight_tunable_bits(old) != zfs_spotlight_tunable_bits(val))
 		zfs_spotlight_purge_async();
 
+	return (0);
+}
+
+/*
+ * zfs_auto_snapshot_hold: a non-zero write takes one hold on the snapshot
+ * automount for the calling process, zero gives one back. Reads as the
+ * number of processes holding it. See zfsctl_automount_hold().
+ */
+static unsigned int zfs_auto_snapshot_hold;
+
+int
+param_set_auto_snapshot_hold(ZFS_MODULE_PARAM_ARGS)
+{
+	unsigned int val = zfsctl_automount_holds();
+	int err;
+
+	err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err != 0 || req->newptr == (user_addr_t)NULL)
+		return (err);
+
+	zfsctl_automount_hold(proc_selfpid(), val != 0);
 	return (0);
 }
 
@@ -954,6 +977,9 @@ ZFS_MODULE_IMPL( , zfs_admin_snapshot, zfs_admin_snapshot,
     UINT, ZMOD_RW, "Allow mkdir/rmdir in .zfs/snapshot");
 ZFS_MODULE_IMPL( , zfs_auto_snapshot, zfs_auto_snapshot,
     UINT, ZMOD_RW, "Automatically mount snapshots on access");
+ZFS_MODULE_PARAM_CALL_IMPL(_tunable, zfs_auto_snapshot_hold, ZMOD_RW,
+    param_set_auto_snapshot_hold_args(zfs_auto_snapshot_hold),
+    "Per-process holds on the snapshot automount (libzfs)");
 ZFS_MODULE_PARAM_CALL_IMPL(_tunable, zfs_disable_spotlight, ZMOD_RW,
     param_set_disable_spotlight_args(zfs_disable_spotlight),
     "com.apple.disable.spotlight for every dataset: 1 on, 2 dirs");

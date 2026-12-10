@@ -95,6 +95,8 @@ extern void zfs_ereport_snapshot_post(const char *subclass, spa_t *spa,
     const char *name);
 
 extern void	zfsctl_mount_signal(char *, boolean_t);
+extern void	zfsctl_automount_hold(pid_t, boolean_t);
+extern uint_t	zfsctl_automount_holds(void);
 
 
 /*

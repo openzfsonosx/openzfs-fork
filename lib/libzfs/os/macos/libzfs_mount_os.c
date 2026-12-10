@@ -653,6 +653,23 @@ do_unmount(zfs_handle_t *zhp, const char *mntpt, int flags)
 }
 
 /*
+ * Take or give back this process's hold on the snapshot automount.
+ * The kernel keeps the holds per process and lets them lapse, so two
+ * zfs commands at once, or one that dies, cannot leave the automount
+ * off; the zfs_auto_snapshot tunable is the administrator's and is
+ * not touched here.
+ */
+static void
+zfs_snapshot_automount_hold(boolean_t hold)
+{
+	unsigned int val = hold ? 1 : 0;
+
+	(void) sysctlbyname(
+	    "kstat.zfs.darwin.tunable.zfs_auto_snapshot_hold",
+	    NULL, NULL, &val, sizeof (val));
+}
+
+/*
  * Given "/Volumes/BOOM" look for any lower mounts with ".zfs/snapshot/"
  * in them - issue unmount.
  */
@@ -668,20 +685,9 @@ unmount_snapshots(zfs_handle_t *zhp, const char *mntpt, int flags)
 		return;
 	/*
 	 * The automounting will kick in, and zed mounts it - so
-	 * we temporarily disable it
+	 * we hold it off while we work
 	 */
-	uint64_t automount = getpid();
-	uint64_t saved_automount = 0;
-	size_t len = sizeof (automount);
-	size_t slen = sizeof (saved_automount);
-
-	/* Remember what the user has it set to */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    &saved_automount, &slen, NULL, 0);
-
-	/* Disable automounting */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    NULL, NULL, &automount, len);
+	zfs_snapshot_automount_hold(B_TRUE);
 
 	FILE *mnttab = fopen(MNTTAB, "re");
 
@@ -699,9 +705,7 @@ unmount_snapshots(zfs_handle_t *zhp, const char *mntpt, int flags)
 	if (mnttab != NULL)
 		(void) fclose(mnttab);
 
-	/* Restore automount setting */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    NULL, NULL, &saved_automount, len);
+	zfs_snapshot_automount_hold(B_FALSE);
 }
 
 int
@@ -795,20 +799,9 @@ zfs_snapshot_mount(zfs_handle_t *zhp, const char *options,
 
 	/*
 	 * The automounting will kick in, and zed mounts it - so
-	 * we temporarily disable it
+	 * we hold it off while we work
 	 */
-	uint64_t automount = getpid();
-	uint64_t saved_automount = 0;
-	size_t len = sizeof (automount);
-	size_t slen = sizeof (saved_automount);
-
-	/* Remember what the user has it set to */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    &saved_automount, &slen, NULL, 0);
-
-	/* Disable automounting */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    NULL, NULL, &automount, len);
+	zfs_snapshot_automount_hold(B_TRUE);
 
 	if (zfs_is_mounted(zhp, NULL)) {
 		ret = EBUSY;
@@ -837,9 +830,7 @@ zfs_snapshot_mount(zfs_handle_t *zhp, const char *options,
 	free(mountpoint);
 
 out:
-	/* Restore automount setting */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    NULL, NULL, &saved_automount, len);
+	zfs_snapshot_automount_hold(B_FALSE);
 
 	return (ret);
 }
@@ -852,20 +843,9 @@ zfs_snapshot_unmount(zfs_handle_t *zhp, int flags)
 
 	/*
 	 * The automounting will kick in, and zed mounts it - so
-	 * we temporarily disable it
+	 * we hold it off while we work
 	 */
-	uint64_t automount = getpid();
-	uint64_t saved_automount = 0;
-	size_t len = sizeof (automount);
-	size_t slen = sizeof (saved_automount);
-
-	/* Remember what the user has it set to */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    &saved_automount, &slen, NULL, 0);
-
-	/* Disable automounting */
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    NULL, NULL, &automount, len);
+	zfs_snapshot_automount_hold(B_TRUE);
 
 	if (!zfs_is_mounted(zhp, NULL)) {
 		ret = ENOENT;
@@ -883,8 +863,7 @@ zfs_snapshot_unmount(zfs_handle_t *zhp, int flags)
 	free(mountpoint);
 
 out:
-	sysctlbyname("kstat.zfs.darwin.tunable.zfs_auto_snapshot",
-	    NULL, NULL, &saved_automount, len);
+	zfs_snapshot_automount_hold(B_FALSE);
 
 	return (ret);
 }
