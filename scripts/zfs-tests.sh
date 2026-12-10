@@ -840,6 +840,10 @@ if [ "$UNAME" = "Darwin" ]; then
 	# Tell ZFS to not to use /Volumes
 	__ZFS_MAIN_MOUNTPOINT_DIR=/
 	export __ZFS_MAIN_MOUNTPOINT_DIR
+	# No volume icon in test file systems: the file is one more
+	# object in them, and reading it modifies them.
+	__ZFS_DISABLE_VOLUME_ICON=1
+	export __ZFS_DISABLE_VOLUME_ICON
 	# Catalina and up has root as read/only.
 	# BigSur gets even harder.
 	sudo /sbin/mount -uw /
