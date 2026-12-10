@@ -877,7 +877,7 @@ extern uint_t zfs_spotlight_tunable_bits(unsigned int value);
 
 /*
  * zfs_disable_spotlight: 2 makes every mount behave as at least
- * com.apple.disable.spotlight=on, any other non-zero value as full.
+ * com.apple.disable.spotlight=dirs, any other non-zero value as on.
  * When what the value stands for changes, names
  * that became hidden (or visible) are purged from xnu's name cache on
  * every mounted ZFS file system, snapshots included.
@@ -956,6 +956,6 @@ ZFS_MODULE_IMPL( , zfs_auto_snapshot, zfs_auto_snapshot,
     UINT, ZMOD_RW, "Automatically mount snapshots on access");
 ZFS_MODULE_PARAM_CALL_IMPL(_tunable, zfs_disable_spotlight, ZMOD_RW,
     param_set_disable_spotlight_args(zfs_disable_spotlight),
-    "com.apple.disable.spotlight for every dataset: 1 full, 2 on");
+    "com.apple.disable.spotlight for every dataset: 1 on, 2 dirs");
 ZFS_MODULE_IMPL( , zfs_disable_trashes, zfs_disable_trashes,
     UINT, ZMOD_RW, "Forcefully stop .Trashes");

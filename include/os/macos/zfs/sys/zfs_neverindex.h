@@ -26,8 +26,8 @@ extern "C" {
 
 /*
  * The synthetic, empty, immutable .metadata_never_index that the root
- * directory of a dataset shows under com.apple.disable.spotlight=full
- * (ZFS_SPOTLIGHT_NEVERINDEX). It is not stored on disk.
+ * directory of a dataset shows under com.apple.disable.spotlight=on or
+ * =neverindex (ZFS_SPOTLIGHT_NEVERINDEX). It is not stored on disk.
  */
 #define	ZFS_NEVERINDEX_NAME	".metadata_never_index"
 

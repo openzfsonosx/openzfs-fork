@@ -1776,9 +1776,11 @@ zfs_purgevfs(mount_t mp, boolean_t reload)
  * an unmount or an export. The property hides either or both names in the
  * root directory of a dataset: they cannot be created there, and one that
  * exists on disk is neither listed nor found by a lookup. In any other
- * directory they are ordinary names. The zfs_disable_spotlight tunable
- * adds to the property on every mount: 2 as "on", any other non-zero
- * value as "full".
+ * directory they are ordinary names. The values "on" and "neverindex"
+ * also show a synthetic .metadata_never_index there (zfs_neverindex.c);
+ * "neverindex" hides nothing. The zfs_disable_spotlight tunable adds to
+ * the property on every mount: 2 as "dirs", any other non-zero value as
+ * "on".
  */
 static const struct {
 	const char	*zsn_name;
@@ -1801,14 +1803,16 @@ uint_t
 zfs_spotlight_prop_bits(uint64_t value)
 {
 	switch (value) {
-	case ZFS_DISABLE_SPOTLIGHT_ON:
+	case ZFS_DISABLE_SPOTLIGHT_DIRS:
 		return (ZFS_SPOTLIGHT_DIRS);
-	case ZFS_DISABLE_SPOTLIGHT_FSEVENTS:
+	case ZFS_DISABLE_SPOTLIGHT_FSEVENTSD:
 		return (ZFS_SPOTLIGHT_FSEVENTSD);
-	case ZFS_DISABLE_SPOTLIGHT_V100:
+	case ZFS_DISABLE_SPOTLIGHT_INDEX:
 		return (ZFS_SPOTLIGHT_V100);
-	case ZFS_DISABLE_SPOTLIGHT_FULL:
+	case ZFS_DISABLE_SPOTLIGHT_ON:
 		return (ZFS_SPOTLIGHT_ALL);
+	case ZFS_DISABLE_SPOTLIGHT_NEVERINDEX:
+		return (ZFS_SPOTLIGHT_NEVERINDEX);
 	case ZFS_DISABLE_SPOTLIGHT_OFF:
 	default:
 		return (0);
@@ -1817,8 +1821,8 @@ zfs_spotlight_prop_bits(uint64_t value)
 
 /*
  * The bits a value of the zfs_disable_spotlight tunable adds to every
- * mount: 2 hides the two directories (as the property value "on"), any
- * other non-zero value also shows .metadata_never_index (as "full").
+ * mount: 2 hides the two directories (as the property value "dirs"), any
+ * other non-zero value also shows .metadata_never_index (as "on").
  */
 uint_t
 zfs_spotlight_tunable_bits(unsigned int value)

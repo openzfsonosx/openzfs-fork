@@ -14,7 +14,8 @@
  */
 
 /*
- * The synthetic .metadata_never_index of com.apple.disable.spotlight=full.
+ * The synthetic .metadata_never_index of com.apple.disable.spotlight=on
+ * and =neverindex.
  *
  * While a mount's effective mode (zfs_spotlight_bits()) has
  * ZFS_SPOTLIGHT_NEVERINDEX, the root directory of the dataset shows an

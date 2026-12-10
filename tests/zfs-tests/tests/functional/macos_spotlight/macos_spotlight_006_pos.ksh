@@ -26,15 +26,15 @@
 #
 # STRATEGY:
 # 1. Tunable 0.  Create an insensitive, a mixed and a sensitive dataset.
-# 2. Insensitive and mixed, value on: mkdir/touch/ln -s of .FSEVENTSD,
+# 2. Insensitive and mixed, value dirs: mkdir/touch/ln -s of .FSEVENTSD,
 #    .FsEventsD and .spotlight-v100 fail with EINVAL.
 # 3. Insensitive: .fseventsd made while off is looked up as .FSEVENTSD
-#    while on (policy-dependent check).  Mixed: .FSEVENTSD, a name of its
+#    while dirs (policy-dependent check).  Mixed: .FSEVENTSD, a name of its
 #    own there, made while off, is blocked too.
-# 4. Insensitive and mixed, value full: .METADATA_NEVER_INDEX is the
+# 4. Insensitive and mixed, value on: .METADATA_NEVER_INDEX is the
 #    synthetic file; on insensitive a real .Metadata_Never_Index made while
 #    off is shadowed (one entry listed) and back after off.
-# 5. Sensitive, value full: .FSEVENTSD, .spotlight-v100 and
+# 5. Sensitive, value on: .FSEVENTSD, .spotlight-v100 and
 #    .METADATA_NEVER_INDEX can be created and are ordinary.
 #
 
@@ -72,7 +72,7 @@ CSMNT=$(get_prop mountpoint $CS)
 # 2. Creation refused under any case
 for ds in $CI $MX; do
 	mnt=$(get_prop mountpoint $ds)
-	spl_set $ds on
+	spl_set $ds dirs
 	for name in .FSEVENTSD .FsEventsD .spotlight-v100 .SPOTLIGHT-V100; do
 		log_mustnot_expect "$SPL_EINVAL" mkdir $mnt/$name
 		log_mustnot_expect "$SPL_EINVAL" touch $mnt/$name
@@ -85,7 +85,7 @@ done
 # 3. Existing directories, looked up under another case
 spl_make_existing $CIMNT $SPL_FSE "ci-data"
 log_must touch $CIMNT/$SPL_FSE/no_log
-spl_set $CI on
+spl_set $CI dirs
 spl_verify_existing_blocked $CIMNT .FSEVENTSD "ci-data" $SPL_FSE
 spl_verify_existing_blocked $CIMNT $SPL_FSE "ci-data"
 spl_set $CI off
@@ -95,7 +95,7 @@ spl_expect "$CIMNT/.FSEVENTSD/data" "$(cat $CIMNT/.FSEVENTSD/data)" "ci-data"
 spl_clean_root $CI off
 
 spl_make_existing $MXMNT .FSEVENTSD "mx-data"
-spl_set $MX on
+spl_set $MX dirs
 spl_verify_existing_blocked $MXMNT .FSEVENTSD "mx-data"
 spl_set $MX off
 spl_verify_existing_usable $MXMNT .FSEVENTSD "mx-data"
@@ -105,7 +105,7 @@ spl_clean_root $MX off
 # 4. The synthetic file under another case
 for ds in $CI $MX; do
 	mnt=$(get_prop mountpoint $ds)
-	spl_set $ds full
+	spl_set $ds on
 	log_must spl_is_synthetic $mnt/.METADATA_NEVER_INDEX
 	log_must spl_is_synthetic $mnt/.Metadata_Never_Index
 	log_mustnot_expect "$SPL_EPERM" rm -f $mnt/.METADATA_NEVER_INDEX
@@ -116,7 +116,7 @@ for ds in $CI $MX; do
 done
 
 log_must eval "echo ci-real > $CIMNT/.Metadata_Never_Index"
-spl_set $CI full
+spl_set $CI on
 spl_verify_synthetic_attrs $CIMNT/$SPL_NI
 spl_expect "entries named $SPL_NI on $CI" \
     "$(spl_count_listed $CIMNT $SPL_NI)" "1"
@@ -127,7 +127,7 @@ log_must spl_listed $CIMNT .Metadata_Never_Index
 log_must rm $CIMNT/.Metadata_Never_Index
 
 # 5. Case-sensitive: other cases are ordinary names
-spl_set $CS full
+spl_set $CS on
 for name in .FSEVENTSD .spotlight-v100; do
 	spl_verify_create_allowed $CSMNT $name
 done

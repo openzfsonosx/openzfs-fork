@@ -202,7 +202,8 @@ tags = ['functional', 'largest_pool']
 tests = ['macos_spotlight_001_pos', 'macos_spotlight_002_pos',
     'macos_spotlight_003_pos', 'macos_spotlight_004_pos',
     'macos_spotlight_005_pos', 'macos_spotlight_006_pos',
-    'macos_spotlight_007_pos', 'macos_spotlight_008_pos']
+    'macos_spotlight_007_pos', 'macos_spotlight_008_pos',
+    'macos_spotlight_010_pos']
 tags = ['functional', 'macos_spotlight']
 
 # Lets Spotlight in on purpose.  Not tagged 'functional', so a default run
