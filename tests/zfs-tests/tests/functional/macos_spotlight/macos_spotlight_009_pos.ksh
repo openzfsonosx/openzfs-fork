@@ -35,7 +35,7 @@
 #    Each command runs under timeout; one that has not returned after
 #    $LIMIT seconds fails the test.  A command that fails quickly is
 #    logged and retried with -f (unmount, export).  Durations are logged.
-# 4. Restore: indexing off, property full on the pool, tunable as before.
+# 4. Restore: indexing off, property on for the pool, tunable as before.
 #
 
 verify_runnable "global"
@@ -57,7 +57,7 @@ function cleanup
 	done
 	rm -rf $TESTDIR/spl.files
 	spl_clean_root $FS inherit
-	spl_clean_root $TESTPOOL full
+	spl_clean_root $TESTPOOL on
 	spl_restore_tunable
 }
 

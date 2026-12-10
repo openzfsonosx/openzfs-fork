@@ -413,11 +413,12 @@ zfs_prop_init(void)
 	};
 
 	static zprop_index_t disable_spotlight_table[] = {
-		{ "off",		ZFS_DISABLE_SPOTLIGHT_OFF },
-		{ "on",			ZFS_DISABLE_SPOTLIGHT_ON },
-		{ "fsevents",	ZFS_DISABLE_SPOTLIGHT_FSEVENTS },
-		{ "v100",		ZFS_DISABLE_SPOTLIGHT_V100 },
-		{ "full",		ZFS_DISABLE_SPOTLIGHT_FULL },
+		{ "off",	ZFS_DISABLE_SPOTLIGHT_OFF },
+		{ "fseventsd",	ZFS_DISABLE_SPOTLIGHT_FSEVENTSD },
+		{ "index",	ZFS_DISABLE_SPOTLIGHT_INDEX },
+		{ "dirs",	ZFS_DISABLE_SPOTLIGHT_DIRS },
+		{ "neverindex",	ZFS_DISABLE_SPOTLIGHT_NEVERINDEX },
+		{ "on",		ZFS_DISABLE_SPOTLIGHT_ON },
 		{ NULL }
 	};
 	/* __APPLE__ */
@@ -671,7 +672,7 @@ zfs_prop_init(void)
 	zprop_register_index(ZFS_PROP_DISABLE_SPOTLIGHT,
 	    "com.apple.disable.spotlight", ZFS_DISABLE_SPOTLIGHT_OFF,
 	    PROP_INHERIT, ZFS_TYPE_FILESYSTEM,
-	    "off | on | fsevents | v100 | full",
+	    "off | fseventsd | index | dirs | neverindex | on",
 	    "COM.APPLE.DISABLE.SPOTLIGHT", disable_spotlight_table, sfeatures);
 	/* __APPLE__ */
 

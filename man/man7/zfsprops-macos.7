@@ -109,8 +109,8 @@ as to only create an entry for the pool's root dataset.
 For lower datasets, set to
 .Sy on .
 .It Xo
-.Sy com.apple.disable.spotlight Ns = Ns Sy off Ns | Ns Sy on Ns | Ns
-.Sy fsevents Ns | Ns Sy v100 Ns | Ns Sy full
+.Sy com.apple.disable.spotlight Ns = Ns Sy off Ns | Ns Sy fseventsd Ns | Ns
+.Sy index Ns | Ns Sy dirs Ns | Ns Sy neverindex Ns | Ns Sy on
 .Xc
 Keeps Spotlight and the file system events daemon
 .Sy fseventsd
@@ -125,10 +125,10 @@ is
 or
 .Sy mixed
 they are matched without regard to case.
-.Bl -tag -width "fsevents"
+.Bl -tag -width "neverindex"
 .It Sy off
 Nothing is blocked.
-.It Sy fsevents
+.It Sy fseventsd
 The directory
 .Pa .fseventsd ,
 where
@@ -140,19 +140,17 @@ One that already exists there is hidden: it is not listed, and looking it
 up fails with
 .Er ENOENT .
 Its contents stay on disk and reappear when the property is set back.
-.It Sy v100
+.It Sy index
 The same for the directory
 .Pa .Spotlight-V100 ,
 where Spotlight keeps its index.
-.It Sy on
+.It Sy dirs
 Both
-.Sy fsevents
+.Sy fseventsd
 and
-.Sy v100 .
-.It Sy full
-As
-.Sy on ,
-and the root directory also shows an empty file
+.Sy index .
+.It Sy neverindex
+The root directory shows an empty file
 .Pa .metadata_never_index ,
 which asks Spotlight not to index the volume.
 The file is not stored on disk: it has mode 0444, is owned by root, has the
@@ -163,21 +161,36 @@ While it is shown it hides a real
 .Pa .metadata_never_index
 in the root directory, which is left untouched and reappears when the
 property is set back.
+Neither directory is hidden:
+.Pa .fseventsd
+and
+.Pa .Spotlight-V100
+can be created, listed and looked up as usual, so
+.Sy fseventsd
+still keeps its log in the dataset.
+.It Sy on
+Both
+.Sy dirs
+and
+.Sy neverindex .
+This is the strongest setting.
 .El
 .Pp
 When the tunable
 .Sy kstat.zfs.darwin.tunable.zfs_disable_spotlight
 is set to 1 (or any non-zero value other than 2), every mounted dataset
 behaves as
-.Sy full ,
+.Sy on ,
 whatever this property says.
 When it is set to 2, the two directories are hidden on every mounted
 dataset, as with
-.Sy on ,
+.Sy dirs ,
 and
 .Pa .metadata_never_index
 is shown only where the property is
-.Sy full .
+.Sy on
+or
+.Sy neverindex .
 When it is set back to 0, each dataset follows its property again.
 A mounted snapshot uses the value its file system had when the snapshot was
 mounted.
@@ -185,8 +198,12 @@ Changes to the property take effect on mounted file systems, and changes to
 the tunable on every mounted dataset, snapshots included, within moments.
 Spotlight itself looks for
 .Pa .metadata_never_index
-only when a volume is mounted, so indexing that is already running stops at
-the next mount.
+only when a volume is mounted, so
+.Sy on
+and
+.Sy neverindex
+affect indexing from the next mount, while the directories are hidden at
+once.
 The names are matched as ASCII; other spellings that a case-insensitive or
 normalizing dataset treats as the same name are not blocked.
 The default value is

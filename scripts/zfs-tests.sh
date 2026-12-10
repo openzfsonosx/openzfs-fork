@@ -603,7 +603,7 @@ ENVIRONMENT:
 	KEEP_SPOTLIGHT_TUNABLE=yes
 	            macOS only: leave the zfs_disable_spotlight tunable as it
 	            is.  By default it is set to 2 for the run (every dataset
-	            behaves as com.apple.disable.spotlight=on) and restored
+	            behaves as com.apple.disable.spotlight=dirs) and restored
 	            on exit.
 
 EXAMPLES:
@@ -924,7 +924,7 @@ fi
 
 #
 # On macOS keep Spotlight and fseventsd out of every test dataset, by
-# making each behave as com.apple.disable.spotlight=on for the run (value
+# making each behave as com.apple.disable.spotlight=dirs for the run (value
 # 2: the two directories are refused, and no .metadata_never_index is
 # added to dataset roots that tests expect to be empty);
 # their .Spotlight-V100 and .fseventsd change datasets behind the tests'

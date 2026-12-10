@@ -172,7 +172,7 @@ function spl_mode_shown
 	typeset value=$2
 
 	case $value in
-	full)
+	on|neverindex)
 		spl_is_synthetic $mnt/$SPL_NI || return 1
 		;;
 	*)
@@ -183,13 +183,13 @@ function spl_mode_shown
 	[[ $SPL_EXISTING_POLICY == "hide" ]] || return 0
 
 	case $value in
-	fsevents)
+	fseventsd)
 		[[ ! -e $mnt/$SPL_FSE ]]
 		;;
-	v100)
+	index)
 		[[ ! -e $mnt/$SPL_V100 ]]
 		;;
-	on|full)
+	dirs|on)
 		[[ ! -e $mnt/$SPL_FSE ]] && [[ ! -e $mnt/$SPL_V100 ]]
 		;;
 	esac
@@ -205,8 +205,8 @@ function spl_wait_mode # mountpoint value
 
 #
 # The mode a dataset now has in effect: its property with the tunable at
-# 0; with the tunable at 2, on unless the property is full; full with any
-# other value of the tunable.
+# 0; with the tunable at 2, dirs unless the property is on or neverindex
+# (then on); on with any other value of the tunable.
 #
 function spl_effective # dataset
 {
@@ -215,10 +215,11 @@ function spl_effective # dataset
 
 	if [[ $tunable == "0" ]]; then
 		echo $value
-	elif [[ $tunable == "2" && $value != "full" ]]; then
-		echo on
+	elif [[ $tunable == "2" && $value != "on" &&
+	    $value != "neverindex" ]]; then
+		echo dirs
 	else
-		echo full
+		echo on
 	fi
 }
 
@@ -410,6 +411,55 @@ function spl_verify_synthetic_attrs # path
 	spl_expect "$f inode" "$(stat -f %i $f)" "$SPL_NI_ID"
 	log_must cat $f
 	spl_expect "$f content" "$(cat $f | wc -c | tr -d ' ')" "0"
+}
+
+#
+# Check that the synthetic .metadata_never_index in the root at mnt refuses
+# every change, even by root: write, append, touch, rm, mv away, mv onto,
+# ln from, ln/ln -s/mkdir onto, cp -c from and onto, chmod, chown, chgrp,
+# chflags and xattr -w all fail; it is unchanged afterwards and no ._ file
+# exists.  Uses mnt/spl.src (a file), made and removed here.  Error texts:
+# EPERM where xnu or the file refuses a change of an immutable file, EEXIST
+# where the name is taken.
+#
+function spl_verify_synthetic_refusals # mountpoint
+{
+	typeset mnt=$1
+	typeset ni=$mnt/$SPL_NI
+	typeset src=$mnt/spl.src
+
+	log_must eval "echo source > $src"
+
+	log_mustnot_expect "$SPL_EPERM" ksh -c "echo x > $ni"
+	log_mustnot_expect "$SPL_EPERM" ksh -c "echo x >> $ni"
+	log_mustnot_expect "$SPL_EPERM" touch $ni
+	log_mustnot_expect "$SPL_EPERM" rm -f $ni
+	log_mustnot_expect "$SPL_EPERM" mv $ni $mnt/spl.moved
+	log_mustnot_expect "$SPL_EPERM" mv $src $ni
+	log_mustnot_expect "$SPL_EPERM" ln $ni $mnt/spl.hard
+	log_mustnot_expect "$SPL_EEXIST" ln $src $ni
+	log_mustnot_expect "$SPL_EEXIST" ln -s spl.src $ni
+	log_mustnot_expect "$SPL_EEXIST" mkdir $ni
+	log_mustnot cp -c $ni $mnt/spl.clone
+	log_mustnot cp -c $src $ni
+	log_mustnot_expect "$SPL_EPERM" chmod 644 $ni
+	log_mustnot_expect "$SPL_EPERM" chown 1 $ni
+	log_mustnot_expect "$SPL_EPERM" chgrp 1 $ni
+	log_mustnot_expect "$SPL_EPERM" chflags noschg $ni
+	log_mustnot_expect "$SPL_EPERM" chflags hidden $ni
+	log_mustnot xattr -w com.openzfs.spl.test value $ni
+
+	log_mustnot test -e $mnt/spl.moved
+	log_mustnot test -e $mnt/spl.hard
+	log_mustnot test -e $mnt/spl.clone
+	log_must test -f $src
+	spl_expect "$src content" "$(cat $src)" "source"
+	log_must test ! -e $mnt/._$SPL_NI
+	log_mustnot spl_listed $mnt ._$SPL_NI
+	spl_expect "xattrs of $ni" "$(xattr $ni | wc -l | tr -d ' ')" "0"
+	spl_verify_synthetic_attrs $ni
+
+	log_must rm $src
 }
 
 #

@@ -19,15 +19,16 @@
 
 #
 # DESCRIPTION:
-# With com.apple.disable.spotlight=on, fsevents or v100, the blocked names
-# (.fseventsd, .Spotlight-V100) cannot be created in the root directory of
-# the dataset by any operation (EINVAL); the names that the value does not
-# block can; in a subdirectory every name can; after 'off' every name can
-# be created in the root again.
+# With com.apple.disable.spotlight=dirs, fseventsd or index, the blocked
+# names (.fseventsd, .Spotlight-V100) cannot be created in the root
+# directory of the dataset by any operation (EINVAL); the names that the
+# value does not block can; in a subdirectory every name can; after 'off'
+# every name can be created in the root again.  (on and neverindex also
+# show a synthetic .metadata_never_index; see tests 004 and 010.)
 #
 # STRATEGY:
 # 1. Tunable 0, so that the property alone decides.
-# 2. For each of on, fsevents and v100: mkdir, touch, open(O_CREAT),
+# 2. For each of dirs, fseventsd and index: mkdir, touch, open(O_CREAT),
 #    ln -s, ln, mv of a file, mv of a directory and cp -c onto each blocked
 #    name in the root fail with EINVAL and leave nothing; the unblocked
 #    names, .metadata_never_index included, can be created and removed;
@@ -57,11 +58,11 @@ spl_tunable_zero
 spl_clean_root $FS off
 log_must mkdir -p $SUB
 
-for value in on fsevents v100; do
+for value in dirs fseventsd index; do
 	case $value in
-	on)		blocked="$SPL_FSE $SPL_V100"; open="" ;;
-	fsevents)	blocked="$SPL_FSE"; open="$SPL_V100" ;;
-	v100)		blocked="$SPL_V100"; open="$SPL_FSE" ;;
+	dirs)		blocked="$SPL_FSE $SPL_V100"; open="" ;;
+	fseventsd)	blocked="$SPL_FSE"; open="$SPL_V100" ;;
+	index)		blocked="$SPL_V100"; open="$SPL_FSE" ;;
 	esac
 
 	log_note "== $SPL_PROP=$value"

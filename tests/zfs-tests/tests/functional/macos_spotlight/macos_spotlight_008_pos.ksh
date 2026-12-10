@@ -24,8 +24,8 @@
 # and the file is there again after each.
 #
 # STRATEGY:
-# 1. Tunable 0, property full on $TESTPOOL/$TESTFS (and inherited full on
-#    the pool's root dataset from setup).
+# 1. Tunable 0, property on for $TESTPOOL/$TESTFS (and on for the
+#    pool's root dataset, set by setup).
 # 2. stat and cat the file, unmount, mount: file back.
 # 3. Hold it open: a plain unmount fails (busy); close it: unmount works;
 #    mount: file back.
@@ -57,7 +57,7 @@ function cleanup
 
 log_onexit cleanup
 
-log_assert "$SPL_PROP=full: unmount, export and rollback after using" \
+log_assert "$SPL_PROP=on: unmount, export and rollback after using" \
     "the synthetic file"
 
 function use_ni
@@ -71,14 +71,14 @@ function remount_check
 {
 	log_must zfs mount $FS
 	log_must ismounted $FS
-	spl_wait_mode $MNT full
+	spl_wait_mode $MNT on
 	spl_verify_synthetic_attrs $NI
 }
 
 spl_tunable_zero
 spl_clean_root $FS off
-spl_set $FS full
-spl_expect "$TESTPOOL value" "$(get_prop $SPL_PROP $TESTPOOL)" "full"
+spl_set $FS on
+spl_expect "$TESTPOOL value" "$(get_prop $SPL_PROP $TESTPOOL)" "on"
 
 # 2
 use_ni
@@ -116,9 +116,9 @@ log_must zpool export $TESTPOOL
 log_mustnot poolexists $TESTPOOL
 log_must zpool import $TESTPOOL
 log_must ismounted $FS
-spl_wait_mode $MNT full
+spl_wait_mode $MNT on
 spl_verify_synthetic_attrs $NI
-spl_wait_mode $(get_prop mountpoint $TESTPOOL) full
+spl_wait_mode $(get_prop mountpoint $TESTPOOL) on
 spl_verify_synthetic_attrs $(get_prop mountpoint $TESTPOOL)/$SPL_NI
 
 # 7
@@ -128,9 +128,9 @@ log_must eval "echo after > $MNT/spl.after"
 use_ni
 log_must zfs rollback $SNAP
 log_mustnot test -e $MNT/spl.after
-spl_wait_mode $MNT full
+spl_wait_mode $MNT on
 spl_verify_synthetic_attrs $NI
 use_ni
 
-log_pass "$SPL_PROP=full: unmount, export and rollback after using" \
+log_pass "$SPL_PROP=on: unmount, export and rollback after using" \
     "the synthetic file"

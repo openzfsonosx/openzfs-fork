@@ -19,7 +19,7 @@
 
 #
 # Create the pool and $TESTPOOL/$TESTFS.  The pool's root dataset gets
-# com.apple.disable.spotlight=full, so that between tests (when a test has
+# com.apple.disable.spotlight=on, so that between tests (when a test has
 # set the tunable to 0) Spotlight and fseventsd leave the test datasets
 # alone; each test sets the values it needs on its own datasets.
 #
@@ -30,6 +30,6 @@ spl_require_macos
 
 DISK=${DISKS%% *}
 default_setup_noexit $DISK
-log_must zfs set $SPL_PROP=full $TESTPOOL
+log_must zfs set $SPL_PROP=on $TESTPOOL
 
 log_pass
