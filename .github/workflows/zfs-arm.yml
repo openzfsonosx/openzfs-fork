@@ -109,6 +109,7 @@ jobs:
 
         echo "Built ZFS successfully on ARM"
     - name: Crypto regression tests
+      if: steps.reuse.outputs.url == ''
       run: |
         tests/zfs-tests/cmd/crypto_test -c tests/zfs-tests/tests/functional/crypto/aes_gcm_test.txt
         tests/zfs-tests/cmd/crypto_test -c tests/zfs-tests/tests/functional/crypto/aes_ccm_test.txt
