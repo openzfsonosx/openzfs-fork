@@ -264,19 +264,43 @@ zvol_os_verify_lock_exit(zvol_state_t *zv, int locks)
 		rw_exit(&zv->zv_suspend_lock);
 }
 
+/*
+ * The register and rename callbacks run on a taskq without any lock, and
+ * sleep for seconds in IOKit waiting for the IOMedia to show its name.
+ * A removal of the zvol in that time frees the IOKit device and then the
+ * zvol_state_t under them. So whoever dispatches such a callback takes a
+ * suspend reference first, with zv_state_lock held or before the zvol is
+ * on zvol_state_list, and only for a zvol that is not ZVOL_REMOVING.
+ * zvol_shutdown_minor() waits for the count to drop before it calls
+ * zvol_os_remove_minor(), so zv and its IOKit device stay valid until
+ * the callback calls zvol_os_async_rele().
+ */
+static void
+zvol_os_async_hold(zvol_state_t *zv)
+{
+	ASSERT(!(zv->zv_flags & ZVOL_REMOVING));
+	atomic_inc(&zv->zv_suspend_ref);
+}
+
+static void
+zvol_os_async_rele(zvol_state_t *zv)
+{
+	mutex_enter(&zv->zv_state_lock);
+	atomic_dec(&zv->zv_suspend_ref);
+	if (zv->zv_flags & ZVOL_REMOVING)
+		cv_broadcast(&zv->zv_removing_cv);
+	mutex_exit(&zv->zv_state_lock);
+}
+
+/* Called with a hold from zvol_os_async_hold(), which it releases. */
 static void
 zvol_os_register_device_cb(zvol_state_t *zv, void *param)
 {
-	int locks;
+	/* Nothing to register if a removal is already waiting for us. */
+	if (!(zv->zv_flags & ZVOL_REMOVING))
+		zvolRegisterDevice(zv);
 
-	if ((locks = zvol_os_verify_and_lock(zv, zv->zv_open_count == 0)) == 0)
-		return;
-
-	zvol_os_verify_lock_exit(zv, locks);
-
-	/* This is a bit racy? */
-	zvolRegisterDevice(zv);
-
+	zvol_os_async_rele(zv);
 }
 
 int
@@ -760,12 +784,18 @@ out_doi:
 	kmem_free(doi, sizeof (dmu_object_info_t));
 
 	if (error == 0) {
+		/*
+		 * Hold the zvol for the callback before a removal can
+		 * find it.
+		 */
+		zvol_os_async_hold(zv);
+
 		rw_enter(&zvol_state_lock, RW_WRITER);
 		zvol_insert(zv);
 		rw_exit(&zvol_state_lock);
 
 		/* Register (async) IOKit zvol after disown and unlock */
-		/* The callback with release the mutex */
+		/* The callback releases the hold */
 		zvol_os_spawn(zv, zvol_os_register_device_cb, NULL);
 
 	} else {
@@ -777,18 +807,31 @@ out_doi:
 }
 
 
-static void zvol_os_rename_device_cb(zvol_state_t *zv, void *param)
+/* Called with a hold from zvol_os_async_hold(), which it releases. */
+static void
+zvol_os_rename_device_cb(zvol_state_t *zv, void *param)
 {
-	int locks;
+	char *name;
 
-	if ((locks = zvol_os_verify_and_lock(zv, zv->zv_open_count == 0)) == 0)
-		return;
+	/*
+	 * Post the symlink event without zv_state_lock, as posting takes
+	 * the namespace lock. Another rename may change the name meanwhile,
+	 * so use a copy.
+	 */
+	name = kmem_alloc(MAXNAMELEN, KM_SLEEP);
+	mutex_enter(&zv->zv_state_lock);
+	strlcpy(name, zv->zv_name, MAXNAMELEN);
+	mutex_exit(&zv->zv_state_lock);
 
-	zvol_add_symlink(zv, zv->zv_zso->zvo_bsdname + 1,
-	    zv->zv_zso->zvo_bsdname);
+	/* Nothing to rename if a removal is already waiting for us. */
+	if (!(zv->zv_flags & ZVOL_REMOVING)) {
+		zfs_ereport_zvol_post(FM_RESOURCE_ZVOL_CREATE_SYMLINK, name,
+		    zv->zv_zso->zvo_bsdname + 1, zv->zv_zso->zvo_bsdname);
+		zvolRenameDevice(zv);
+	}
+	kmem_free(name, MAXNAMELEN);
 
-	zvol_os_verify_lock_exit(zv, locks);
-	zvolRenameDevice(zv);
+	zvol_os_async_rele(zv);
 }
 
 int
@@ -809,7 +852,15 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 	hlist_del(&zv->zv_hlink);
 	hlist_add_head(&zv->zv_hlink, ZVOL_HT_HEAD(zv->zv_hash));
 
-	zvol_os_spawn(zv, zvol_os_rename_device_cb, NULL);
+	/*
+	 * The IOKit side is renamed later, on a taskq. A zvol that is being
+	 * removed has no IOKit device left to rename, and may be freed
+	 * before the callback runs.
+	 */
+	if (!(zv->zv_flags & ZVOL_REMOVING)) {
+		zvol_os_async_hold(zv);
+		zvol_os_spawn(zv, zvol_os_rename_device_cb, NULL);
+	}
 
 	/*
 	 * The block device's read-only state is briefly changed causing

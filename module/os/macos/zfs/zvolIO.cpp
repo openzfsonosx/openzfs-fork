@@ -1118,7 +1118,8 @@ zvolRenameDevice(zvol_state_t *zv)
 		return (EINVAL);
 	}
 
-	if ((zvol = zv->zv_zso->zvo_iokitdev->dev) == NULL) {
+	if (zv->zv_zso->zvo_iokitdev == NULL ||
+	    (zvol = zv->zv_zso->zvo_iokitdev->dev) == NULL) {
 		dprintf("%s couldn't get zvol device\n", __func__);
 		return (EINVAL);
 	}
@@ -1140,6 +1141,13 @@ zvolRenameDevice(zvol_state_t *zv)
 	    (2ULL * kSecondScale), NULL) != 0)
 		dprintf("wait for rename failed.\n");
 
+	/*
+	 * The caller's hold kept the device alive through the wait. If a
+	 * removal began meanwhile, it is waiting for us: do not reset media
+	 * that is about to go away.
+	 */
+	if (zv->zv_flags & ZVOL_REMOVING)
+		return (0);
 
 	if (zvol->offlineDevice() != 0 ||
 	    zvol->onlineDevice() != 0) {
