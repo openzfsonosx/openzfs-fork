@@ -147,6 +147,84 @@ static clock_t ignore_lookups_time[IGNORE_MAX] = {0};
 	} while (0)
 
 /*
+ * libzfs suspends the automount around its own snapshot mounts and
+ * unmounts by taking a hold, through the tunable zfs_auto_snapshot_hold.
+ * A hold belongs to a process and lapses after ZFSCTL_HOLD_NSEC, so
+ * holders cannot disturb each other and a process that dies holding one
+ * cannot leave the automount off. zfs_auto_snapshot stays what the
+ * administrator set.
+ */
+#define	ZFSCTL_HOLD_MAX		16
+#define	ZFSCTL_HOLD_NSEC	SEC2NSEC(30)
+
+typedef struct zfsctl_automount_hold {
+	pid_t		zah_pid;
+	uint_t		zah_count;
+	hrtime_t	zah_time;
+} zfsctl_automount_hold_t;
+
+static zfsctl_automount_hold_t zfsctl_holds[ZFSCTL_HOLD_MAX];
+static kmutex_t zfsctl_holds_lock;
+static boolean_t zfsctl_holds_ready = B_FALSE;
+
+/* Take (or give back) one hold for a process. */
+void
+zfsctl_automount_hold(pid_t pid, boolean_t hold)
+{
+	zfsctl_automount_hold_t *zah, *mine = NULL, *spare = NULL;
+	hrtime_t now = gethrtime();
+
+	if (!zfsctl_holds_ready)
+		return;
+
+	mutex_enter(&zfsctl_holds_lock);
+	for (int i = 0; i < ZFSCTL_HOLD_MAX; i++) {
+		zah = &zfsctl_holds[i];
+		if (zah->zah_count != 0 &&
+		    now - zah->zah_time > ZFSCTL_HOLD_NSEC)
+			zah->zah_count = 0;
+		if (zah->zah_count != 0 && zah->zah_pid == pid)
+			mine = zah;
+		else if (zah->zah_count == 0 && spare == NULL)
+			spare = zah;
+	}
+	if (hold) {
+		/* With the table full the automount is simply not held */
+		if (mine == NULL && spare != NULL) {
+			mine = spare;
+			mine->zah_pid = pid;
+		}
+		if (mine != NULL) {
+			mine->zah_count++;
+			mine->zah_time = now;
+		}
+	} else if (mine != NULL) {
+		mine->zah_count--;
+	}
+	mutex_exit(&zfsctl_holds_lock);
+}
+
+/* The number of processes that hold the automount off right now. */
+uint_t
+zfsctl_automount_holds(void)
+{
+	hrtime_t now = gethrtime();
+	uint_t n = 0;
+
+	if (!zfsctl_holds_ready)
+		return (0);
+
+	mutex_enter(&zfsctl_holds_lock);
+	for (int i = 0; i < ZFSCTL_HOLD_MAX; i++) {
+		if (zfsctl_holds[i].zah_count != 0 &&
+		    now - zfsctl_holds[i].zah_time <= ZFSCTL_HOLD_NSEC)
+			n++;
+	}
+	mutex_exit(&zfsctl_holds_lock);
+	return (n);
+}
+
+/*
  * Check if the given vnode is a part of the virtual .zfs directory.
  */
 boolean_t
@@ -1175,8 +1253,8 @@ zfsctl_snapshot_mount(struct vnode *vp, int flags)
 	dprintf("%s: entry: id %llu: pid %d tid %p: auto %u\n",
 	    __func__, zp->z_id, getpid(), curthread, zfs_auto_snapshot);
 
-	if (zfs_auto_snapshot != 1) {
-		dprintf("%s: zfs_auto_snapshot disabled\n", __func__);
+	if (zfs_auto_snapshot != 1 || zfsctl_automount_holds() != 0) {
+		dprintf("%s: zfs_auto_snapshot disabled or held\n", __func__);
 		IGNORE_ADD(getpid(), curthread, gethrtime());
 		return (0);
 	}
@@ -1664,6 +1742,9 @@ zfsctl_unmount_thread(void *notused)
 void
 zfsctl_init(void)
 {
+	mutex_init(&zfsctl_holds_lock, NULL, MUTEX_DEFAULT, NULL);
+	zfsctl_holds_ready = B_TRUE;
+
 	mutex_init(&zfsctl_mounts_lock, NULL, MUTEX_DEFAULT, NULL);
 	list_create(&zfsctl_mounts_list, sizeof (zfsctl_mounts_waiting_t),
 	    offsetof(zfsctl_mounts_waiting_t, zcm_node));
@@ -1687,6 +1768,9 @@ zfsctl_init(void)
 void
 zfsctl_fini(void)
 {
+	zfsctl_holds_ready = B_FALSE;
+	mutex_destroy(&zfsctl_holds_lock);
+
 	mutex_destroy(&zfsctl_mounts_lock);
 	list_destroy(&zfsctl_mounts_list);
 
