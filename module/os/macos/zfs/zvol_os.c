@@ -259,9 +259,13 @@ zvol_os_verify_lock_exit(zvol_state_t *zv, int locks)
 {
 	if (locks & ZVOL_LOCK_SPA)
 		spa_namespace_exit(FTAG);
-	mutex_exit(&zv->zv_state_lock);
+	/*
+	 * Drop zv_suspend_lock first: once zv_state_lock is dropped, a
+	 * removal that was waiting for it may free the zvol.
+	 */
 	if (locks & ZVOL_LOCK_SUSPEND)
 		rw_exit(&zv->zv_suspend_lock);
+	mutex_exit(&zv->zv_state_lock);
 }
 
 /*
@@ -576,25 +580,58 @@ zvol_os_clear_private_cb(zvol_state_t *zv, void *param)
 	zvolRemoveDeviceTerminate(param);
 }
 
+/*
+ * Post a zvol symlink event. zfs_ereport_zvol_post() takes the namespace
+ * lock, and a first open takes the namespace lock before zv_state_lock, so
+ * this must not be called with zv_state_lock held: pass copies of the
+ * names. bsdname is zvo_bsdname ("rdiskN").
+ */
+static void
+zvol_os_post_symlink(const char *subclass, const char *name,
+    const char *bsdname)
+{
+	if (name[0] == '\0' || bsdname[0] == '\0')
+		return;
+
+	zfs_ereport_zvol_post(subclass, name, &bsdname[1], bsdname);
+}
+
+/*
+ * Called from zvol_shutdown_minor() with zv_state_lock held and the zvol
+ * marked ZVOL_REMOVING. The lock is dropped while the symlink event is
+ * posted, as zvol_os_remove_minor() on Linux drops it; the caller still
+ * owns the zvol, and anyone who gets the lock meanwhile sees the flag.
+ */
 void
 zvol_os_remove_minor(zvol_state_t *zv)
 {
 	void *term;
+	char *name, *bsdname;
 
 	dprintf("%s\n", __func__);
+
+	ASSERT(MUTEX_HELD(&zv->zv_state_lock));
 
 	/* We can do all removal work, except call terminate. */
 	term = zvolRemoveDevice(zv);
 	if (term == NULL)
 		return;
 
-	zvol_remove_symlink(zv);
-
 	zv->zv_zso->zvo_iokitdev = NULL;
+
+	name = kmem_strdup(zv->zv_name);
+	bsdname = kmem_strdup(zv->zv_zso->zvo_bsdname);
+
+	mutex_exit(&zv->zv_state_lock);
+
+	zvol_os_post_symlink(FM_RESOURCE_ZVOL_REMOVE_SYMLINK, name, bsdname);
+	kmem_strfree(name);
+	kmem_strfree(bsdname);
 
 	/* Call terminate in the background */
 	zvol_os_spawn(zv, zvol_os_clear_private_cb, term);
 
+	mutex_enter(&zv->zv_state_lock);
 }
 
 /*
@@ -807,29 +844,36 @@ out_doi:
 }
 
 
-/* Called with a hold from zvol_os_async_hold(), which it releases. */
+/*
+ * Called with a hold from zvol_os_async_hold(), which it releases.
+ * param is a copy of the name before the rename, which it frees.
+ */
 static void
 zvol_os_rename_device_cb(zvol_state_t *zv, void *param)
 {
+	char *oldname = param;
 	char *name;
 
 	/*
-	 * Post the symlink event without zv_state_lock, as posting takes
-	 * the namespace lock. Another rename may change the name meanwhile,
-	 * so use a copy.
+	 * Post the symlink events here, without zv_state_lock, and not in
+	 * zvol_os_rename_minor(), which holds it. Another rename may change
+	 * the name meanwhile, so use a copy.
 	 */
-	name = kmem_alloc(MAXNAMELEN, KM_SLEEP);
 	mutex_enter(&zv->zv_state_lock);
-	strlcpy(name, zv->zv_name, MAXNAMELEN);
+	name = kmem_strdup(zv->zv_name);
 	mutex_exit(&zv->zv_state_lock);
+
+	zvol_os_post_symlink(FM_RESOURCE_ZVOL_REMOVE_SYMLINK, oldname,
+	    zv->zv_zso->zvo_bsdname);
 
 	/* Nothing to rename if a removal is already waiting for us. */
 	if (!(zv->zv_flags & ZVOL_REMOVING)) {
-		zfs_ereport_zvol_post(FM_RESOURCE_ZVOL_CREATE_SYMLINK, name,
-		    zv->zv_zso->zvo_bsdname + 1, zv->zv_zso->zvo_bsdname);
+		zvol_os_post_symlink(FM_RESOURCE_ZVOL_CREATE_SYMLINK, name,
+		    zv->zv_zso->zvo_bsdname);
 		zvolRenameDevice(zv);
 	}
-	kmem_free(name, MAXNAMELEN);
+	kmem_strfree(name);
+	kmem_strfree(oldname);
 
 	zvol_os_async_rele(zv);
 }
@@ -843,7 +887,7 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 	ASSERT(RW_LOCK_HELD(&zvol_state_lock));
 	ASSERT(MUTEX_HELD(&zv->zv_state_lock));
 
-	zvol_remove_symlink(zv);
+	char *oldname = kmem_strdup(zv->zv_name);
 
 	strlcpy(zv->zv_name, newname, sizeof (zv->zv_name));
 
@@ -853,13 +897,17 @@ zvol_os_rename_minor(zvol_state_t *zv, const char *newname)
 	hlist_add_head(&zv->zv_hlink, ZVOL_HT_HEAD(zv->zv_hash));
 
 	/*
-	 * The IOKit side is renamed later, on a taskq. A zvol that is being
-	 * removed has no IOKit device left to rename, and may be freed
-	 * before the callback runs.
+	 * The IOKit side is renamed later, on a taskq, which also posts
+	 * the symlink events for the old and the new name: that cannot be
+	 * done here, with zv_state_lock held. A zvol that is being removed
+	 * has no IOKit device left to rename, and may be freed before the
+	 * callback runs.
 	 */
 	if (!(zv->zv_flags & ZVOL_REMOVING)) {
 		zvol_os_async_hold(zv);
-		zvol_os_spawn(zv, zvol_os_rename_device_cb, NULL);
+		zvol_os_spawn(zv, zvol_os_rename_device_cb, oldname);
+	} else {
+		kmem_strfree(oldname);
 	}
 
 	/*
@@ -905,6 +953,12 @@ zvol_os_open_zv(zvol_state_t *zv, int flag, int otyp, struct proc *p)
 
 	ASSERT(MUTEX_HELD(&zv->zv_state_lock));
 	ASSERT(zv->zv_open_count != 0 || RW_READ_HELD(&zv->zv_suspend_lock));
+
+	/* The minor is being removed: no new opens. */
+	if (zv->zv_flags & ZVOL_REMOVING) {
+		error = ENXIO;
+		goto out_mutex;
+	}
 
 	/*
 	 * We often race opens due to DiskArb. So if spa_namespace_lock is
