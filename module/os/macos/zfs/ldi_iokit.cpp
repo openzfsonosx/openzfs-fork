@@ -1897,6 +1897,18 @@ handle_check_media_iokit(struct ldi_handle *lhp, int *status)
 
 	LH_MEDIA(lhp)->retain();
 
+	/*
+	 * An IOMedia that IOKit is terminating (the disk was unplugged) is
+	 * gone, whatever size it still reports.  Say so, instead of leaving
+	 * the removal to the offline notification alone.
+	 */
+	if (LH_MEDIA(lhp)->isInactive()) {
+		dprintf("%s media is inactive\n", __func__);
+		LH_MEDIA(lhp)->release();
+		*status = DKIO_DEV_GONE;
+		return (0);
+	}
+
 	/* Validate device size */
 	if (LH_MEDIA(lhp)->getSize() == 0) {
 		dprintf("%s media reported 0 size\n", __func__);
