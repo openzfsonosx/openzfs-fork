@@ -2242,6 +2242,76 @@ exit:
 	return (error);
 }
 
+/*
+ * XNU passes the ACL of a new object to create and mkdir in va_acl: the
+ * entries given to openx_np(2) or mkdirx_np(2), followed by the ones XNU
+ * inherits from the parent, which it marks KAUTH_ACE_INHERITED.
+ * zfs_create() and zfs_mkdir() do not look at va_acl. If it is left
+ * unsupported XNU writes it to the xattr com.apple.system.Security
+ * instead, where nothing reads it, as getattr answers va_acl from the
+ * znode.
+ *
+ * Inheritance stays with ZFS, which has already given the new object the
+ * entries the aclinherit property allows. Only the explicit entries are
+ * taken from va_acl and put in front of those, through the setattr path,
+ * which knows how to translate them.
+ */
+int zfs_vnop_setattr(struct vnop_setattr_args *ap);
+
+static void
+zfs_vnop_newobj_acl(struct vnode *vp, vattr_t *vap, vfs_context_t ctx)
+{
+	kauth_acl_t in, cur = NULL, acl;
+	int i, n = 0, nexplicit = 0, ncur = 0;
+	vattr_t ava;
+	struct vnop_setattr_args sa;
+
+	if (!VATTR_IS_ACTIVE(vap, va_acl))
+		return;
+
+	in = vap->va_acl;
+	if (in != (kauth_acl_t)KAUTH_FILESEC_NONE &&
+	    in->acl_entrycount != KAUTH_FILESEC_NOACL) {
+		for (i = 0; i < in->acl_entrycount; i++) {
+			if (!(in->acl_ace[i].ace_flags & KAUTH_ACE_INHERITED))
+				nexplicit++;
+		}
+	}
+	if (nexplicit == 0) {
+		VATTR_SET_SUPPORTED(vap, va_acl);
+		return;
+	}
+
+	if (zfs_macos_getacl(VTOZ(vp), &cur, B_TRUE, NULL) != 0)
+		cur = NULL;
+	if (cur != NULL && cur->acl_entrycount != KAUTH_FILESEC_NOACL)
+		ncur = cur->acl_entrycount;
+
+	acl = kauth_acl_alloc(nexplicit + ncur);
+	if (acl != NULL) {
+		for (i = 0; i < in->acl_entrycount; i++) {
+			if (!(in->acl_ace[i].ace_flags & KAUTH_ACE_INHERITED))
+				acl->acl_ace[n++] = in->acl_ace[i];
+		}
+		for (i = 0; i < ncur; i++)
+			acl->acl_ace[n++] = cur->acl_ace[i];
+		acl->acl_entrycount = n;
+		acl->acl_flags = in->acl_flags;
+
+		VATTR_INIT(&ava);
+		VATTR_SET(&ava, va_acl, acl);
+		sa.a_desc = &vnop_setattr_desc;
+		sa.a_vp = vp;
+		sa.a_vap = &ava;
+		sa.a_context = ctx;
+		if (zfs_vnop_setattr(&sa) == 0)
+			VATTR_SET_SUPPORTED(vap, va_acl);
+		kauth_acl_free(acl);
+	}
+	if (cur != NULL)
+		kauth_acl_free(cur);
+}
+
 int
 zfs_vnop_create(struct vnop_create_args *ap)
 #if 0
@@ -2323,6 +2393,7 @@ zfs_vnop_create(struct vnop_create_args *ap)
 			VATTR_SET_SUPPORTED(vap, va_change_time);
 		if (VATTR_IS_ACTIVE(vap, va_backup_time))
 			VATTR_SET_SUPPORTED(vap, va_backup_time);
+		zfs_vnop_newobj_acl(ZTOV(zp), vap, ap->a_context);
 
 		uint64_t missing = 0;
 		missing =
@@ -2593,6 +2664,8 @@ zfs_vnop_mkdir(struct vnop_mkdir_args *ap)
 
 		VERIFY3P(zp->z_zfsvfs, ==,
 		    vfs_fsprivate(vnode_mount(*ap->a_vpp)));
+
+		zfs_vnop_newobj_acl(*ap->a_vpp, ap->a_vap, ap->a_context);
 
 
 	} else {
