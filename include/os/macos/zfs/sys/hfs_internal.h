@@ -223,6 +223,9 @@ struct user64_ext_access_t {
 #define	FSCTL_FIOSEEKDATA IOCBASECMD(FSIOC_FIOSEEKDATA)
 #endif
 
+/* <sys/content_protection.h> is not in the Kernel framework. */
+#define	ZFS_PROTECTION_CLASS_D	4	/* PROTECTION_CLASS_D: no protection */
+
 // END of definitions
 
 #endif
