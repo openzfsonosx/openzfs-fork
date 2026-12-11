@@ -1842,6 +1842,8 @@ aces_from_acl(ace_t *aces, int *nentries, struct kauth_acl *k_acl,
 			flags |= ACE_NO_PROPAGATE_INHERIT_ACE;
 		if (ace_flags & KAUTH_ACE_ONLY_INHERIT)
 			flags |= ACE_INHERIT_ONLY_ACE;
+		if (ace_flags & KAUTH_ACE_INHERITED)
+			flags |= ACE_INHERITED_ACE;
 		ace->a_flags = flags;
 
 		switch (ace_flags & KAUTH_ACE_KINDMASK) {
