@@ -1859,6 +1859,8 @@ zfs_macos_getacl(znode_t *zp, struct kauth_acl **aclpp, boolean_t skipaclchk,
 			ace_flags |= KAUTH_ACE_LIMIT_INHERIT;
 		if (flags & ACE_INHERIT_ONLY_ACE)
 			ace_flags |= KAUTH_ACE_ONLY_INHERIT;
+		if (flags & ACE_INHERITED_ACE)
+			ace_flags |= KAUTH_ACE_INHERITED;
 
 		// type = aclp->z_acl[i].a_type;
 		switch (type) {
