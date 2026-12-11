@@ -2853,6 +2853,20 @@ zfs_vnop_setattr(struct vnop_setattr_args *ap)
 	vattr_t *vap = ap->a_vap;
 	xvattr_t xva; /* va_flags */
 
+	/*
+	 * Every file is in data protection class D, see
+	 * zfs_getattr_znode_unlocked().  A request for that class is
+	 * satisfied already; no other class can be given.
+	 */
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+		if (vap->va_dataprotect_class != ZFS_PROTECTION_CLASS_D)
+			return (SET_ERROR(ENOTSUP));
+		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+		/* Nothing else to set: no transaction for it. */
+		if ((vap->va_active & ~VNODE_ATTR_va_dataprotect_class) == 0)
+			return (0);
+	}
+
 	if (VATTR_IS_ACTIVE(vap, va_access_time)) {
 		ZFS_TIME_ENCODE(&vap->va_access_time, zp->z_atime);
 	}
