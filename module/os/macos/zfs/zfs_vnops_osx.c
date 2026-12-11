@@ -2266,6 +2266,12 @@ zfs_vnop_newobj_acl(struct vnode *vp, vattr_t *vap, vfs_context_t ctx)
 	vattr_t ava;
 	struct vnop_setattr_args sa;
 
+	/* Derived from uid and gid, see zfs_vnop_setattr(). */
+	if (VATTR_IS_ACTIVE(vap, va_uuuid))
+		VATTR_SET_SUPPORTED(vap, va_uuuid);
+	if (VATTR_IS_ACTIVE(vap, va_guuid))
+		VATTR_SET_SUPPORTED(vap, va_guuid);
+
 	if (!VATTR_IS_ACTIVE(vap, va_acl))
 		return;
 
@@ -2981,6 +2987,15 @@ zfs_vnop_setattr(struct vnop_setattr_args *ap)
 			VATTR_SET_SUPPORTED(vap, va_mode);
 		if (VATTR_IS_ACTIVE(vap, va_acl))
 			VATTR_SET_SUPPORTED(vap, va_acl);
+		/*
+		 * Owner and group UUIDs are derived from uid and gid (see
+		 * getattr). Left unsupported, XNU stores them in a filesec
+		 * in the xattr com.apple.system.Security, never read back.
+		 */
+		if (VATTR_IS_ACTIVE(vap, va_uuuid))
+			VATTR_SET_SUPPORTED(vap, va_uuuid);
+		if (VATTR_IS_ACTIVE(vap, va_guuid))
+			VATTR_SET_SUPPORTED(vap, va_guuid);
 		if (VATTR_IS_ACTIVE(vap, va_uid))
 			VATTR_SET_SUPPORTED(vap, va_uid);
 		if (VATTR_IS_ACTIVE(vap, va_gid))
