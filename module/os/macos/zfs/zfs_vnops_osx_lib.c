@@ -33,6 +33,7 @@
 #include <sys/uuid.h>
 #include <sys/utfconv.h>
 #include <sys/finderinfo.h>
+#include <sys/hfs_internal.h>
 #include <libkern/crypto/md5.h>
 
 extern int zfs_vnop_force_formd_normalized_output; /* disabled by default */
@@ -551,6 +552,15 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 		VATTR_SET_SUPPORTED(vap, va_backup_time);
 	if (VATTR_IS_ACTIVE(vap, va_flags))
 		VATTR_SET_SUPPORTED(vap, va_flags);
+	/*
+	 * There is no per-file content protection: every file is in the
+	 * class that means "no protection".  Answering lets getattrlist(2)
+	 * with ATTR_CMN_DATA_PROTECT_FLAGS and fcntl(F_GETPROTECTIONCLASS)
+	 * succeed as they do on APFS, where they fail with EINVAL and
+	 * ENOTSUP if the attribute is left unsupported.
+	 */
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class))
+		VATTR_RETURN(vap, va_dataprotect_class, ZFS_PROTECTION_CLASS_D);
 	if (VATTR_IS_ACTIVE(vap, va_parentid))
 		VATTR_SET_SUPPORTED(vap, va_parentid);
 
