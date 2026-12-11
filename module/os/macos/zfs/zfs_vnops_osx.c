@@ -4919,7 +4919,7 @@ zfs_vnop_makenamedstream(struct vnop_makenamedstream_args *ap)
 		/* It is interesting we don't need to set name here */
 	}
 
-	kmem_free(prefixed_name, strlen(prefixed_name));
+	spa_strfree(__DECONST(char *, prefixed_name));
 
 out:
 	if (xdzp)
