@@ -156,8 +156,6 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
 	int error = 0;
 	uint64_t	parent;
-	sa_bulk_attr_t bulk[4];
-	int count = 0;
 #ifdef VNODE_ATTR_va_addedtime
 	uint64_t addtime[2] = { 0 };
 #endif
@@ -206,20 +204,17 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 	else if (ishardlink)
 		zp->z_finder_hardlink = TRUE;
 
-	/* Work out which SA we need to fetch */
-
-	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_PARENT(zfsvfs), NULL, &parent, 8);
-	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL,
-	    &zp->z_pflags, 8);
-
 	/*
-	 * Unfortunately, sa_bulk_lookup does not let you handle optional
-	 * SA entries - so have to look up the optionals individually.
+	 * The flags are not read here: z_pflags in the znode is what
+	 * every change is made to first and stored from afterwards, so
+	 * the stored copy is never newer.  Reading it back undid changes
+	 * that were on their way to being stored.
 	 */
-	error = sa_bulk_lookup(zp->z_sa_hdl, bulk, count);
+	error = sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs), &parent,
+	    sizeof (parent));
 	if (error) {
-		dprintf("ZFS: Warning: getattr failed sa_bulk_lookup: %d, "
-		    "parent %llu, flags %llu\n", error, parent, zp->z_pflags);
+		dprintf("ZFS: Warning: getattr failed sa_lookup: %d, "
+		    "parent %llu\n", error, parent);
 		mutex_exit(&zp->z_lock);
 		zfs_exit(zfsvfs, FTAG);
 		return (0);

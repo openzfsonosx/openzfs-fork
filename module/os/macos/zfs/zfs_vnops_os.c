@@ -2876,10 +2876,9 @@ zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 			ASSERT(vnode_isreg(vp));
 
 		/*
-		 * zfs_getattr_znode_unlocked() reads z_pflags back from
-		 * the SA, under z_lock.  Without z_lock here, a getattr
-		 * between the change of z_pflags and its sa_update()
-		 * puts the old flags back, and the change is lost.
+		 * zfs_getattr_znode_unlocked() takes the flags from
+		 * z_pflags under z_lock.  With z_lock here it sees all
+		 * of a change of several flags, or none of it.
 		 */
 		mutex_enter(&zp->z_lock);
 		zfs_xvattr_set(zp, xvap, tx);
