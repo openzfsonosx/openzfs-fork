@@ -2845,7 +2845,15 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 		if (XVA_ISSET_REQ(xvap, XAT_AV_SCANSTAMP))
 			ASSERT(vnode_isreg(vp));
 
+		/*
+		 * zfs_getattr_znode_unlocked() reads z_pflags back from
+		 * the SA, under z_lock.  Without z_lock here, a getattr
+		 * between the change of z_pflags and its sa_update()
+		 * puts the old flags back, and the change is lost.
+		 */
+		mutex_enter(&zp->z_lock);
 		zfs_xvattr_set(zp, xvap, tx);
+		mutex_exit(&zp->z_lock);
 	}
 
 	if (fuid_dirtied)
@@ -3016,15 +3024,15 @@ zfs_rename_exchange_links(zfsvfs_t *zfsvfs, zfs_dirlock_t *sdl, znode_t *szp,
 	znode_t *tdzp = tdl->dl_dzp;
 	int error;
 
-	szp->z_pflags |= ZFS_AV_MODIFIED;
+	atomic_or_64(&szp->z_pflags, ZFS_AV_MODIFIED);
 	if (tdzp->z_pflags & ZFS_PROJINHERIT)
-		szp->z_pflags |= ZFS_PROJINHERIT;
+		atomic_or_64(&szp->z_pflags, ZFS_PROJINHERIT);
 	VERIFY0(sa_update(szp->z_sa_hdl, SA_ZPL_FLAGS(zfsvfs),
 	    (void *)&szp->z_pflags, sizeof (uint64_t), tx));
 
-	tzp->z_pflags |= ZFS_AV_MODIFIED;
+	atomic_or_64(&tzp->z_pflags, ZFS_AV_MODIFIED);
 	if (sdzp->z_pflags & ZFS_PROJINHERIT)
-		tzp->z_pflags |= ZFS_PROJINHERIT;
+		atomic_or_64(&tzp->z_pflags, ZFS_PROJINHERIT);
 	VERIFY0(sa_update(tzp->z_sa_hdl, SA_ZPL_FLAGS(zfsvfs),
 	    (void *)&tzp->z_pflags, sizeof (uint64_t), tx));
 
@@ -3466,9 +3474,9 @@ top:
 	if (error == 0) {
 		error = zfs_link_create(tdl, szp, tx, ZRENAMING);
 		if (error == 0) {
-			szp->z_pflags |= ZFS_AV_MODIFIED;
+			atomic_or_64(&szp->z_pflags, ZFS_AV_MODIFIED);
 			if (tdzp->z_pflags & ZFS_PROJINHERIT)
-				szp->z_pflags |= ZFS_PROJINHERIT;
+				atomic_or_64(&szp->z_pflags, ZFS_PROJINHERIT);
 
 			error = sa_update(szp->z_sa_hdl, SA_ZPL_FLAGS(zfsvfs),
 			    (void *)&szp->z_pflags, sizeof (uint64_t), tx);
