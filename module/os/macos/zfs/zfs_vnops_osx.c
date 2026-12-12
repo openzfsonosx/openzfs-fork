@@ -847,6 +847,10 @@ out:
 }
 #endif
 
+int zfs_vnop_setattr(struct vnop_setattr_args *ap);
+static int zfs_vnop_setattr_cas(struct vnop_setattr_args *ap,
+    uint32_t *cas_bsdflags);
+
 int
 zfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 #if 0
@@ -1045,6 +1049,52 @@ zfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 		}
 #endif
 
+		case FSIOC_CAS_BSDFLAGS:
+		{
+			/*
+			 * Compare and swap of the BSD flags.  XNU has done the
+			 * chflags(2) permission checks (chflags0()) before it
+			 * calls here.  The flags are changed only if they
+			 * still have the value the caller read; the value
+			 * found is returned either way, and a mismatch is not
+			 * an error: the caller compares actual_flags with
+			 * expected_flags.  zfs_setattr_cas() compares again
+			 * inside its transaction, under the lock that it
+			 * holds while it sets the flags.
+			 *
+			 * As with chflags(2), flags that ZFS does not keep
+			 * (UF_COMPRESSED, SF_RESTRICTED, UF_DATAVAULT,
+			 * SF_DATALESS, ...) are dropped without an error:
+			 * the swap reports success, and the flags read
+			 * afterwards are new_flags without those.
+			 */
+			struct fsioc_cas_bsdflags *cas =
+			    (struct fsioc_cas_bsdflags *)ap->a_data;
+			struct vnop_setattr_args sa;
+			struct vnode_attr va;
+
+			if (vfs_isrdonly(zfsvfs->z_vfs)) {
+				error = SET_ERROR(EROFS);
+				break;
+			}
+			cas->actual_flags = zfs_getbsdflags(zp);
+			if (cas->actual_flags == cas->expected_flags &&
+			    cas->new_flags != cas->actual_flags) {
+				uint32_t found = cas->expected_flags;
+
+				VATTR_INIT(&va);
+				VATTR_SET(&va, va_flags, cas->new_flags);
+				sa.a_desc = &vnop_setattr_desc;
+				sa.a_vp = ap->a_vp;
+				sa.a_vap = &va;
+				sa.a_context = ap->a_context;
+				error = zfs_vnop_setattr_cas(&sa, &found);
+				if (error == 0)
+					cas->actual_flags = found;
+			}
+			break;
+		}
+
 		case ZFS_IOC_REWRITE:
 		{
 			zfs_rewrite_args_t *args =
@@ -1173,8 +1223,10 @@ zfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 					to_zp->z_document_id =
 					    zp->z_document_id;
 					zp->z_document_id = 0;
-					to_zp->z_pflags |= ZFS_TRACKED;
-					zp->z_pflags &= ~ZFS_TRACKED;
+					atomic_or_64(&to_zp->z_pflags,
+					    ZFS_TRACKED);
+					atomic_and_64(&zp->z_pflags,
+					    ~ZFS_TRACKED);
 
 					/* Commit to disk */
 					zfs_setattr_set_documentid(to_zp,
@@ -2837,8 +2889,19 @@ zfs_vnop_getattr(struct vnop_getattr_args *ap)
 	return (error);
 }
 
-int
-zfs_vnop_setattr(struct vnop_setattr_args *ap)
+/*
+ * cas_bsdflags is NULL for a plain setattr.  For FSIOC_CAS_BSDFLAGS it
+ * points at the BSD flags the file must still have; if it has others,
+ * nothing is set, they are returned there, and the result is 0.
+ *
+ * The flags are compared here first and, for good, in zfs_setattr_cas().
+ * What a request for UF_TRACKED or UF_COMPRESSED does besides setting
+ * the flag (a document id is written, the decmpfs xattrs are removed)
+ * happens between the two, so it is done even if the second compare
+ * then fails.  Both are harmless to repeat when the caller tries again.
+ */
+static int
+zfs_vnop_setattr_cas(struct vnop_setattr_args *ap, uint32_t *cas_bsdflags)
 #if 0
 	struct vnop_setattr_args {
 		struct vnode	*a_vp;
@@ -2852,6 +2915,20 @@ zfs_vnop_setattr(struct vnop_setattr_args *ap)
 	znode_t *zp = VTOZ(ap->a_vp);
 	vattr_t *vap = ap->a_vap;
 	xvattr_t xva; /* va_flags */
+
+	/*
+	 * Every file is in data protection class D, see
+	 * zfs_getattr_znode_unlocked().  A request for that class is
+	 * satisfied already; no other class can be given.
+	 */
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class)) {
+		if (vap->va_dataprotect_class != ZFS_PROTECTION_CLASS_D)
+			return (SET_ERROR(ENOTSUP));
+		VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+		/* Nothing else to set: no transaction for it. */
+		if ((vap->va_active & ~VNODE_ATTR_va_dataprotect_class) == 0)
+			return (0);
+	}
 
 	if (VATTR_IS_ACTIVE(vap, va_access_time)) {
 		ZFS_TIME_ENCODE(&vap->va_access_time, zp->z_atime);
@@ -2896,13 +2973,21 @@ zfs_vnop_setattr(struct vnop_setattr_args *ap)
 		zfs_exit(zp->z_zfsvfs, FTAG);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
+		/* One look at the flags, for the compare and the request. */
+		uint64_t pflags = zp->z_pflags;
+
+		if (cas_bsdflags != NULL &&
+		    zfs_pflags_to_bsdflags(pflags) != *cas_bsdflags) {
+			*cas_bsdflags = zfs_pflags_to_bsdflags(pflags);
+			return (0);
+		}
 
 		/*
 		 * If TRACKED is wanted, and not previously set,
 		 * go set DocumentID
 		 */
 		if ((vap->va_flags & UF_TRACKED) &&
-		    !(zp->z_pflags & ZFS_TRACKED)) {
+		    !(pflags & ZFS_TRACKED)) {
 			zfs_setattr_generate_id(zp, 0, NULL);
 			/* flags updated in vnops */
 			zfs_setattr_set_documentid(zp, B_FALSE);
@@ -2941,7 +3026,7 @@ zfs_vnop_setattr(struct vnop_setattr_args *ap)
 		}
 
 		/* Map OS X file flags to zfs file flags */
-		error = zfs_setbsdflags(zp, vap->va_flags, &xva);
+		error = zfs_pflags_setbsdflags(pflags, vap->va_flags, &xva);
 		if (!error) {
 			memcpy(&xva.xva_vattr, vap, sizeof (vattr_t));
 			/* memcpy overwrote */
@@ -2970,7 +3055,8 @@ zfs_vnop_setattr(struct vnop_setattr_args *ap)
 
 	}
 
-	error = zfs_setattr(VTOZ(ap->a_vp), vap, /* flag */0, cr);
+	error = zfs_setattr_cas(VTOZ(ap->a_vp), vap, /* flag */0, cr,
+	    cas_bsdflags);
 
 	dprintf("vnop_setattr: called on vp %p with mask %llx, err=%d\n",
 	    ap->a_vp, vap->va_mask, error);
@@ -3045,6 +3131,12 @@ zfs_vnop_setattr(struct vnop_setattr_args *ap)
 	if (error)
 		dprintf("ZFS: vnop_setattr return failure %d\n", error);
 	return (error);
+}
+
+int
+zfs_vnop_setattr(struct vnop_setattr_args *ap)
+{
+	return (zfs_vnop_setattr_cas(ap, NULL));
 }
 
 int

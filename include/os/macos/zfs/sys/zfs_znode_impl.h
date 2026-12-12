@@ -208,6 +208,8 @@ uint32_t fnv_32a_str(const char *str, uint32_t hval);
 
 int zfs_setbsdflags(struct znode *, uint32_t bsdflags, xvattr_t *);
 uint32_t zfs_getbsdflags(struct znode *zp);
+int zfs_pflags_setbsdflags(uint64_t pflags, uint32_t bsdflags, xvattr_t *);
+uint32_t zfs_pflags_to_bsdflags(uint64_t pflags);
 
 #ifdef	__cplusplus
 }

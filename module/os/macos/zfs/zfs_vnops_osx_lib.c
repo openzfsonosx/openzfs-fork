@@ -33,6 +33,7 @@
 #include <sys/uuid.h>
 #include <sys/utfconv.h>
 #include <sys/finderinfo.h>
+#include <sys/hfs_internal.h>
 #include <libkern/crypto/md5.h>
 
 extern int zfs_vnop_force_formd_normalized_output; /* disabled by default */
@@ -551,6 +552,15 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 		VATTR_SET_SUPPORTED(vap, va_backup_time);
 	if (VATTR_IS_ACTIVE(vap, va_flags))
 		VATTR_SET_SUPPORTED(vap, va_flags);
+	/*
+	 * There is no per-file content protection: every file is in the
+	 * class that means "no protection".  Answering lets getattrlist(2)
+	 * with ATTR_CMN_DATA_PROTECT_FLAGS and fcntl(F_GETPROTECTIONCLASS)
+	 * succeed as they do on APFS, where they fail with EINVAL and
+	 * ENOTSUP if the attribute is left unsupported.
+	 */
+	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class))
+		VATTR_RETURN(vap, va_dataprotect_class, ZFS_PROTECTION_CLASS_D);
 	if (VATTR_IS_ACTIVE(vap, va_parentid))
 		VATTR_SET_SUPPORTED(vap, va_parentid);
 
@@ -651,10 +661,9 @@ zfs_vnop_ioctl_fullfsync(struct vnode *vp, vfs_context_t ct, zfsvfs_t *zfsvfs)
  * so we'll have a direct convert as well.
  */
 uint32_t
-zfs_getbsdflags(znode_t *zp)
+zfs_pflags_to_bsdflags(uint64_t zflags)
 {
 	uint32_t  bsdflags = 0;
-	uint64_t zflags = zp->z_pflags;
 
 	if (zflags & ZFS_NODUMP)
 		bsdflags |= UF_NODUMP;
@@ -689,13 +698,22 @@ zfs_getbsdflags(znode_t *zp)
 	return (bsdflags);
 }
 
-int
-zfs_setbsdflags(znode_t *zp, uint32_t ioctl_flags, xvattr_t *xva)
+uint32_t
+zfs_getbsdflags(znode_t *zp)
 {
-	uint64_t zfs_flags;
-	xoptattr_t *xoap;
+	return (zfs_pflags_to_bsdflags(zp->z_pflags));
+}
 
-	zfs_flags = zp->z_pflags;
+/*
+ * Ask in xva for the changes that turn the flags of zfs_flags into
+ * ioctl_flags.  The caller passes the value of z_pflags that it has
+ * looked at, so that the request and the caller's view agree.
+ */
+int
+zfs_pflags_setbsdflags(uint64_t zfs_flags, uint32_t ioctl_flags,
+    xvattr_t *xva)
+{
+	xoptattr_t *xoap;
 
 	xva_init(xva);
 	xoap = xva_getxoptattr(xva);
@@ -739,6 +757,12 @@ zfs_setbsdflags(znode_t *zp, uint32_t ioctl_flags, xvattr_t *xva)
 #undef FLAG_CHANGE
 
 	return (0);
+}
+
+int
+zfs_setbsdflags(znode_t *zp, uint32_t ioctl_flags, xvattr_t *xva)
+{
+	return (zfs_pflags_setbsdflags(zp->z_pflags, ioctl_flags, xva));
 }
 
 /*

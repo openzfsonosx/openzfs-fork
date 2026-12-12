@@ -1589,8 +1589,13 @@ zfs_tstamp_update_setup_ext(znode_t *zp, uint_t flag, uint64_t mtime[2],
 
 	if (flag & ATTR_MTIME) {
 		ZFS_TIME_ENCODE(&now, mtime);
+		/*
+		 * Callers do not hold a lock that a setattr of the BSD
+		 * flags holds too, so do not store a whole z_pflags
+		 * that was read earlier: that can undo a flag change.
+		 */
 		if (zp->z_zfsvfs->z_use_fuids) {
-			zp->z_pflags |= (ZFS_ARCHIVE |
+			atomic_or_64(&zp->z_pflags, ZFS_ARCHIVE |
 			    ZFS_AV_MODIFIED);
 		}
 	}
@@ -1598,7 +1603,7 @@ zfs_tstamp_update_setup_ext(znode_t *zp, uint_t flag, uint64_t mtime[2],
 	if (flag & ATTR_CTIME) {
 		ZFS_TIME_ENCODE(&now, ctime);
 		if (zp->z_zfsvfs->z_use_fuids)
-			zp->z_pflags |= ZFS_ARCHIVE;
+			atomic_or_64(&zp->z_pflags, ZFS_ARCHIVE);
 	}
 }
 
@@ -1904,7 +1909,7 @@ zfs_trunc(znode_t *zp, uint64_t end)
 	    NULL, &zp->z_size, sizeof (zp->z_size));
 
 	if (end == 0) {
-		zp->z_pflags &= ~ZFS_SPARSE;
+		atomic_and_64(&zp->z_pflags, ~ZFS_SPARSE);
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs),
 		    NULL, &zp->z_pflags, 8);
 	}

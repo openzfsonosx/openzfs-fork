@@ -223,6 +223,22 @@ struct user64_ext_access_t {
 #define	FSCTL_FIOSEEKDATA IOCBASECMD(FSIOC_FIOSEEKDATA)
 #endif
 
+/*
+ * Set the BSD flags if they still have the expected value (<sys/fsctl.h>,
+ * which the Kernel framework does not carry).
+ */
+#ifndef FSIOC_CAS_BSDFLAGS
+struct fsioc_cas_bsdflags {
+	uint32_t expected_flags;	/* [IN] expected flags */
+	uint32_t new_flags;		/* [IN] new value to set */
+	uint32_t actual_flags;		/* [OUT] the actual flags in inode */
+};
+#define	FSIOC_CAS_BSDFLAGS _IOWR('A', 20, struct fsioc_cas_bsdflags)
+#endif
+
+/* <sys/content_protection.h> is not in the Kernel framework. */
+#define	ZFS_PROTECTION_CLASS_D	4	/* PROTECTION_CLASS_D: no protection */
+
 // END of definitions
 
 #endif
