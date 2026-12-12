@@ -1173,8 +1173,10 @@ zfs_vnop_ioctl(struct vnop_ioctl_args *ap)
 					to_zp->z_document_id =
 					    zp->z_document_id;
 					zp->z_document_id = 0;
-					to_zp->z_pflags |= ZFS_TRACKED;
-					zp->z_pflags &= ~ZFS_TRACKED;
+					atomic_or_64(&to_zp->z_pflags,
+					    ZFS_TRACKED);
+					atomic_and_64(&zp->z_pflags,
+					    ~ZFS_TRACKED);
 
 					/* Commit to disk */
 					zfs_setattr_set_documentid(to_zp,
