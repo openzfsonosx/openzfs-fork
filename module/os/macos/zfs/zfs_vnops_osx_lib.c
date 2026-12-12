@@ -661,10 +661,9 @@ zfs_vnop_ioctl_fullfsync(struct vnode *vp, vfs_context_t ct, zfsvfs_t *zfsvfs)
  * so we'll have a direct convert as well.
  */
 uint32_t
-zfs_getbsdflags(znode_t *zp)
+zfs_pflags_to_bsdflags(uint64_t zflags)
 {
 	uint32_t  bsdflags = 0;
-	uint64_t zflags = zp->z_pflags;
 
 	if (zflags & ZFS_NODUMP)
 		bsdflags |= UF_NODUMP;
@@ -699,13 +698,22 @@ zfs_getbsdflags(znode_t *zp)
 	return (bsdflags);
 }
 
-int
-zfs_setbsdflags(znode_t *zp, uint32_t ioctl_flags, xvattr_t *xva)
+uint32_t
+zfs_getbsdflags(znode_t *zp)
 {
-	uint64_t zfs_flags;
-	xoptattr_t *xoap;
+	return (zfs_pflags_to_bsdflags(zp->z_pflags));
+}
 
-	zfs_flags = zp->z_pflags;
+/*
+ * Ask in xva for the changes that turn the flags of zfs_flags into
+ * ioctl_flags.  The caller passes the value of z_pflags that it has
+ * looked at, so that the request and the caller's view agree.
+ */
+int
+zfs_pflags_setbsdflags(uint64_t zfs_flags, uint32_t ioctl_flags,
+    xvattr_t *xva)
+{
+	xoptattr_t *xoap;
 
 	xva_init(xva);
 	xoap = xva_getxoptattr(xva);
@@ -749,6 +757,12 @@ zfs_setbsdflags(znode_t *zp, uint32_t ioctl_flags, xvattr_t *xva)
 #undef FLAG_CHANGE
 
 	return (0);
+}
+
+int
+zfs_setbsdflags(znode_t *zp, uint32_t ioctl_flags, xvattr_t *xva)
+{
+	return (zfs_pflags_setbsdflags(zp->z_pflags, ioctl_flags, xva));
 }
 
 /*
