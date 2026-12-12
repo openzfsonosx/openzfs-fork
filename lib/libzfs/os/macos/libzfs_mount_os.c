@@ -568,7 +568,7 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 }
 
 static int
-do_unmount_impl(const char *mntpt, int flags)
+do_unmount_impl(const char *mntpt, int flags, boolean_t direct)
 {
 	const char *du_argv[] = {
 		"/usr/sbin/diskutil", "unmount", mntpt, NULL };
@@ -579,7 +579,17 @@ do_unmount_impl(const char *mntpt, int flags)
 	int rc;
 
 	/*
-	 * Always go through DiskArbitration, and try a plain unmount first
+	 * Nearly always nothing holds the file system, and unmount(2)
+	 * does it without starting a process: diskutil takes about a
+	 * tenth of a second per dataset.  It is never forced here.  If
+	 * it fails, for instance with EBUSY because mds has the Spotlight
+	 * index of the volume open, carry on as before.
+	 */
+	if (direct && unmount(mntpt, 0) == 0)
+		return (0);
+
+	/*
+	 * Go through DiskArbitration, and try a plain unmount first
 	 * even when forcing: it asks mds and other claimants to let go of
 	 * the volume. A forced unmount while mds still has files open can
 	 * leave the unmount waiting forever in vflush().
@@ -619,7 +629,7 @@ do_unmount(zfs_handle_t *zhp, const char *mntpt, int flags)
 	 */
 	unmount_snapshots(zhp, mntpt, flags);
 
-	rv = do_unmount_impl(mntpt, flags);
+	rv = do_unmount_impl(mntpt, flags, B_TRUE);
 
 	/* We might need to remove the proxy as well */
 	if (rv == 0 && zhp != NULL) {
@@ -698,7 +708,8 @@ unmount_snapshots(zfs_handle_t *zhp, const char *mntpt, int flags)
 			if (strncmp("/.zfs/snapshot/",
 			    &entry.mnt_mountp[mntlen], 15) == 0) {
 				/* Unmount it */
-				do_unmount_impl(entry.mnt_mountp, MS_FORCE);
+				do_unmount_impl(entry.mnt_mountp, MS_FORCE,
+				    B_FALSE);
 			}
 		}
 	}
