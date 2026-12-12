@@ -47,6 +47,8 @@
 #include <IOKit/IOBSD.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/storage/IOMedia.h>
+#include <DiskArbitration/DiskArbitration.h>
+#include <pthread.h>
 
 /*
  * The default OpenZFS icon. Compare against known values to see if it needs
@@ -418,6 +420,203 @@ zfs_adjust_mount_options(zfs_handle_t *zhp, const char *mntpoint,
 }
 
 /*
+ * A mount on a proxy disk (com.apple.devdisk) gives diskarbitrationd a
+ * disk to probe and a mount to record.  It probes one disk at a time,
+ * and does not handle a request for a disk before that disk has
+ * appeared.  If hundreds of such mounts are made at once, as zfs mount -a
+ * and zpool import do, its request list grows to tens of thousands and it
+ * is busy for many minutes.  So these mounts are made one at a time
+ * (zfs_devdisk_mount_lock), and after each one we wait until Disk
+ * Arbitration knows the volume, which takes some tens of milliseconds.
+ *
+ * The calls to Disk Arbitration are synchronous and have no time limit:
+ * with a daemon that does not answer they do not return.  So a thread of
+ * its own makes them, and the mount waits for that thread for at most
+ * ZFS_DA_WAIT_SECS by the clock.  When the time runs out:
+ *
+ * - the daemon answered, but did not know the volume.  The thread drops
+ *   its session, in case the daemon was restarted.  After
+ *   ZFS_DA_WAIT_TRIES such mounts in a row this process stops waiting.
+ * - the daemon did not answer, and the thread is still in the call.
+ *   After ZFS_DA_WAIT_TRIES such mounts in a row, later mounts do not
+ *   wait while that lasts; the waiting starts again once the call has
+ *   returned.
+ *
+ * ZFS_MOUNT_NO_DA_WAIT in the environment turns the wait off.
+ */
+static pthread_mutex_t zfs_devdisk_mount_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#define	ZFS_DA_WAIT_POLL_US	500
+#define	ZFS_DA_WAIT_SECS	3
+#define	ZFS_DA_WAIT_TRIES	3
+
+static struct {
+	pthread_mutex_t	dw_lock;
+	pthread_cond_t	dw_cv;
+	boolean_t	dw_started;	/* the thread exists */
+	boolean_t	dw_off;		/* no more waiting in this process */
+	char		*dw_path;	/* mount point to ask about */
+	boolean_t	dw_busy;	/* the thread has not finished it */
+	boolean_t	dw_cancel;	/* nobody waits for it any more */
+	boolean_t	dw_known;	/* the answer */
+	int		dw_unknown;	/* mounts in a row: not known in time */
+	int		dw_stalled;	/* mounts in a row: no answer in time */
+} zfs_da_wait = {
+	.dw_lock = PTHREAD_MUTEX_INITIALIZER,
+	.dw_cv = PTHREAD_COND_INITIALIZER
+};
+
+static void *
+zfs_da_wait_thread(void *arg)
+{
+	DASessionRef session = NULL;
+
+	(void) arg;
+	(void) pthread_mutex_lock(&zfs_da_wait.dw_lock);
+	for (;;) {
+		CFURLRef url;
+		char *path;
+		boolean_t known = B_FALSE;
+		boolean_t cancel = B_FALSE;
+
+		while (zfs_da_wait.dw_path == NULL)
+			(void) pthread_cond_wait(&zfs_da_wait.dw_cv,
+			    &zfs_da_wait.dw_lock);
+		path = zfs_da_wait.dw_path;
+		zfs_da_wait.dw_path = NULL;
+		(void) pthread_mutex_unlock(&zfs_da_wait.dw_lock);
+
+		url = CFURLCreateFromFileSystemRepresentation(
+		    kCFAllocatorDefault, (const UInt8 *)path, strlen(path),
+		    true);
+		while (!known && !cancel) {
+			DADiskRef disk = NULL;
+
+			if (session == NULL)
+				session = DASessionCreate(kCFAllocatorDefault);
+			if (session != NULL && url != NULL)
+				disk = DADiskCreateFromVolumePath(
+				    kCFAllocatorDefault, session, url);
+			if (disk != NULL) {
+				CFDictionaryRef desc =
+				    DADiskCopyDescription(disk);
+
+				if (desc != NULL) {
+					known = CFDictionaryContainsKey(desc,
+					    kDADiskDescriptionVolumePathKey);
+					CFRelease(desc);
+				}
+				CFRelease(disk);
+			}
+			if (known)
+				break;
+			(void) usleep(ZFS_DA_WAIT_POLL_US);
+			(void) pthread_mutex_lock(&zfs_da_wait.dw_lock);
+			cancel = zfs_da_wait.dw_cancel;
+			(void) pthread_mutex_unlock(&zfs_da_wait.dw_lock);
+		}
+		if (url != NULL)
+			CFRelease(url);
+		free(path);
+		/* A restarted daemon does not know the old session. */
+		if (!known && session != NULL) {
+			CFRelease(session);
+			session = NULL;
+		}
+
+		(void) pthread_mutex_lock(&zfs_da_wait.dw_lock);
+		zfs_da_wait.dw_known = known;
+		zfs_da_wait.dw_busy = B_FALSE;
+		(void) pthread_cond_broadcast(&zfs_da_wait.dw_cv);
+	}
+	return (NULL);
+}
+
+/* Wait for the thread to finish what it has, until the given time. */
+static void
+zfs_da_wait_idle(const struct timespec *until)
+{
+	while (zfs_da_wait.dw_busy) {
+		if (pthread_cond_timedwait(&zfs_da_wait.dw_cv,
+		    &zfs_da_wait.dw_lock, until) != 0)
+			break;
+	}
+}
+
+/* Call with zfs_devdisk_mount_lock held. */
+static void
+zfs_mount_wait_diskarbitration(const char *mntpt)
+{
+	struct timespec until;
+	pthread_t tid;
+
+	(void) pthread_mutex_lock(&zfs_da_wait.dw_lock);
+	if (zfs_da_wait.dw_off)
+		goto out;
+	if (!zfs_da_wait.dw_started) {
+		if (getenv("ZFS_MOUNT_NO_DA_WAIT") != NULL ||
+		    pthread_create(&tid, NULL, zfs_da_wait_thread,
+		    NULL) != 0) {
+			zfs_da_wait.dw_off = B_TRUE;
+			goto out;
+		}
+		(void) pthread_detach(tid);
+		zfs_da_wait.dw_started = B_TRUE;
+	}
+
+	/* The daemon has not answered for a while, and still does not. */
+	if (zfs_da_wait.dw_busy && zfs_da_wait.dw_stalled >= ZFS_DA_WAIT_TRIES)
+		goto out;
+
+	(void) clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += ZFS_DA_WAIT_SECS;
+
+	/* Still in a call made for an earlier mount? */
+	zfs_da_wait_idle(&until);
+	if (zfs_da_wait.dw_busy) {
+		zfs_da_wait.dw_stalled++;
+		goto out;
+	}
+
+	if ((zfs_da_wait.dw_path = strdup(mntpt)) == NULL)
+		goto out;
+	zfs_da_wait.dw_busy = B_TRUE;
+	zfs_da_wait.dw_cancel = B_FALSE;
+	zfs_da_wait.dw_known = B_FALSE;
+	(void) pthread_cond_broadcast(&zfs_da_wait.dw_cv);
+	zfs_da_wait_idle(&until);
+
+	if (!zfs_da_wait.dw_busy && zfs_da_wait.dw_known) {
+		zfs_da_wait.dw_unknown = 0;
+		zfs_da_wait.dw_stalled = 0;
+		goto out;
+	}
+
+	/*
+	 * Out of time.  Tell the thread to stop asking.  If it does so
+	 * at once the daemon answers and does not know the volume; if
+	 * not, it is in a call that the daemon has not answered.
+	 */
+	zfs_da_wait.dw_cancel = B_TRUE;
+	(void) clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_nsec += MSEC2NSEC(50);
+	if (until.tv_nsec >= NANOSEC) {
+		until.tv_nsec -= NANOSEC;
+		until.tv_sec++;
+	}
+	zfs_da_wait_idle(&until);
+	if (zfs_da_wait.dw_busy) {
+		zfs_da_wait.dw_stalled++;
+	} else {
+		zfs_da_wait.dw_stalled = 0;
+		if (++zfs_da_wait.dw_unknown >= ZFS_DA_WAIT_TRIES)
+			zfs_da_wait.dw_off = B_TRUE;
+	}
+out:
+	(void) pthread_mutex_unlock(&zfs_da_wait.dw_lock);
+}
+
+/*
  * if (zmount(zhp, zfs_get_name(zhp), mountpoint, MS_OPTIONSTR | flags,
  * MNTTYPE_ZFS, NULL, 0, mntopts, sizeof (mntopts)) != 0) {
  */
@@ -425,6 +624,8 @@ int
 do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 {
 	int rv;
+	boolean_t proxy = B_FALSE;	/* devdisk lock held */
+	boolean_t ondisk = B_FALSE;	/* mounting /dev/diskN */
 	const char *spec = zfs_get_name(zhp);
 	const char *fstype = MNTTYPE_ZFS;
 	struct zfs_mount_args mnt_args;
@@ -473,6 +674,10 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 		    ((devdisk == ZFS_DEVDISK_POOLONLY) &&
 		    ispool)) {
 
+			/* From the new disk to the wait, see above. */
+			proxy = B_TRUE;
+			(void) pthread_mutex_lock(&zfs_devdisk_mount_lock);
+
 			strlcpy(zc.zc_name, zhp->zfs_name, sizeof (zc.zc_name));
 
 			zcmd_alloc_dst_nvlist(zhp->zfs_hdl, &zc, 0);
@@ -512,6 +717,7 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 				snprintf(zc.zc_name, sizeof (zc.zc_name),
 				    "/dev/%s", value);
 				mnt_args.fspec = zc.zc_name;
+				ondisk = B_TRUE;
 			}
 
 			/* free outnvl */
@@ -551,11 +757,16 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 
 	/* Check if we need to create/update icon */
 	if (rv == 0) {
+		/* mflag has MNT_UPDATE for a remount, see above. */
+		if (ondisk && !(mflag & MNT_UPDATE))
+			zfs_mount_wait_diskarbitration(rpath ? rpath : dir);
 		if (!zfs_mount_has_snapshot(zhp))
 			zfs_mount_seticon(dir);
 	} else {
 		rv = errno;
 	}
+	if (proxy)
+		(void) pthread_mutex_unlock(&zfs_devdisk_mount_lock);
 
 	/* 1.9.4 did not have projectquotas, check if user should upgrade */
 	if (rv == EIO)
@@ -568,7 +779,7 @@ do_mount(zfs_handle_t *zhp, const char *dir, const char *optptr, int mflag)
 }
 
 static int
-do_unmount_impl(const char *mntpt, int flags)
+do_unmount_impl(const char *mntpt, int flags, boolean_t direct)
 {
 	const char *du_argv[] = {
 		"/usr/sbin/diskutil", "unmount", mntpt, NULL };
@@ -579,7 +790,17 @@ do_unmount_impl(const char *mntpt, int flags)
 	int rc;
 
 	/*
-	 * Always go through DiskArbitration, and try a plain unmount first
+	 * Nearly always nothing holds the file system, and unmount(2)
+	 * does it without starting a process: diskutil takes about a
+	 * tenth of a second per dataset.  It is never forced here.  If
+	 * it fails, for instance with EBUSY because mds has the Spotlight
+	 * index of the volume open, carry on as before.
+	 */
+	if (direct && unmount(mntpt, 0) == 0)
+		return (0);
+
+	/*
+	 * Go through DiskArbitration, and try a plain unmount first
 	 * even when forcing: it asks mds and other claimants to let go of
 	 * the volume. A forced unmount while mds still has files open can
 	 * leave the unmount waiting forever in vflush().
@@ -619,7 +840,7 @@ do_unmount(zfs_handle_t *zhp, const char *mntpt, int flags)
 	 */
 	unmount_snapshots(zhp, mntpt, flags);
 
-	rv = do_unmount_impl(mntpt, flags);
+	rv = do_unmount_impl(mntpt, flags, B_TRUE);
 
 	/* We might need to remove the proxy as well */
 	if (rv == 0 && zhp != NULL) {
@@ -698,7 +919,8 @@ unmount_snapshots(zfs_handle_t *zhp, const char *mntpt, int flags)
 			if (strncmp("/.zfs/snapshot/",
 			    &entry.mnt_mountp[mntlen], 15) == 0) {
 				/* Unmount it */
-				do_unmount_impl(entry.mnt_mountp, MS_FORCE);
+				do_unmount_impl(entry.mnt_mountp, MS_FORCE,
+				    B_FALSE);
 			}
 		}
 	}
