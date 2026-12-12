@@ -2063,15 +2063,32 @@ zfs_getattr(vnode_t *vp, vattr_t *vap, int flags, cred_t *cr,
  *			- ATTR_NOACLCHECK (CIFS context only).
  *		cr	- credentials of caller.
  *		ct	- caller context
+ *		cas_bsdflags - NULL, or the BSD flags the file must still
+ *			  have for anything to be set (FSIOC_CAS_BSDFLAGS).
  *
- *	RETURN:	0 on success, error code on failure.
+ *	OUT:	cas_bsdflags - the BSD flags found, if they differed.
+ *
+ *	RETURN:	0 on success, error code on failure.  Finding other flags
+ *		than *cas_bsdflags is not a failure: nothing is set, 0 is
+ *		returned and the caller compares.
  *
  * Timestamps:
  *	vp - ctime updated, mtime updated if size changed.
+ *
+ * The flags are compared once the transaction is assigned, and under
+ * z_acl_lock, which is held until they are set.  chflags(2) sets its
+ * flags here with z_acl_lock held too (zfs_vnop_setattr() adds the mode
+ * to a flags request), so compare-and-swap callers exclude each other
+ * and the setting done by chflags(2).  The lock is the file's own, and
+ * it is not held while waiting for the transaction.  Only the transfer
+ * of a document id changes a BSD flag (UF_TRACKED) elsewhere, without
+ * these locks: a compare-and-swap does not exclude it.
  */
 int
-zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
+zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
+    uint32_t *cas_bsdflags)
 {
+	boolean_t	cas_lost = B_FALSE;
 	vnode_t		*vp = ZTOV(zp);
 	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
 	objset_t	*os = zfsvfs->z_os;
@@ -2678,8 +2695,21 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 			projid = ZFS_INVALID_PROJID;
 	}
 
-	if (mask & (ATTR_UID|ATTR_GID|ATTR_MODE))
+	if ((mask & (ATTR_UID|ATTR_GID|ATTR_MODE)) || cas_bsdflags != NULL)
 		mutex_enter(&zp->z_acl_lock);
+
+	if (cas_bsdflags != NULL) {
+		uint32_t found = zfs_getbsdflags(zp);
+
+		if (found != *cas_bsdflags) {
+			/* Nothing has been changed yet. */
+			mutex_exit(&zp->z_acl_lock);
+			*cas_bsdflags = found;
+			cas_lost = B_TRUE;
+			err = EBUSY;	/* not returned, see out2 */
+			goto out;
+		}
+	}
 
 	SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_FLAGS(zfsvfs), NULL,
 	    &zp->z_pflags, sizeof (zp->z_pflags));
@@ -2862,7 +2892,7 @@ zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
 	if (mask != 0)
 		zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap, mask, fuidp);
 
-	if (mask & (ATTR_UID|ATTR_GID|ATTR_MODE))
+	if ((mask & (ATTR_UID|ATTR_GID|ATTR_MODE)) || cas_bsdflags != NULL)
 		mutex_exit(&zp->z_acl_lock);
 
 	if (attrzp) {
@@ -2888,7 +2918,10 @@ out:
 		fuidp = NULL;
 	}
 
-	if (err) {
+	if (cas_lost) {
+		/* An assigned tx cannot be aborted; commit it empty. */
+		dmu_tx_commit(tx);
+	} else if (err) {
 		dmu_tx_abort(tx);
 	} else {
 		ASSERT3S(count, <=, ARRAY_SIZE(bulk));
@@ -2897,11 +2930,19 @@ out:
 	}
 
 out2:
-	if (!err && os->os_sync == ZFS_SYNC_ALWAYS)
+	if (cas_lost)
+		err = 0;
+	else if (!err && os->os_sync == ZFS_SYNC_ALWAYS)
 		err = zil_commit(zilog, 0);
 
 	zfs_exit(zfsvfs, FTAG);
 	return (err);
+}
+
+int
+zfs_setattr(znode_t *zp, vattr_t *vap, int flags, cred_t *cr)
+{
+	return (zfs_setattr_cas(zp, vap, flags, cr, NULL));
 }
 
 typedef struct zfs_zlock {

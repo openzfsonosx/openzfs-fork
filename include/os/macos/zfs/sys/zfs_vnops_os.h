@@ -166,6 +166,8 @@ extern int zfs_mkdir(znode_t *dzp, char *dirname, vattr_t *vap,
 extern int zfs_rmdir(znode_t *dzp, char *name, znode_t *cwd,
 	cred_t *cr, int flags);
 extern int zfs_setattr(znode_t *zp, vattr_t *vap, int flag, cred_t *cr);
+extern int zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flag, cred_t *cr,
+	uint32_t *cas_bsdflags);
 
 /*
  * zfs_rename() rflags, using the Linux renameat2() names and values so
