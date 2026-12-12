@@ -760,6 +760,11 @@ to set the maximum pipe size for sends/receives.
 Disabled by default on Linux
 due to an unfixed deadlock in Linux's pipe size handling code.
 .
+.It Sy ZFS_MOUNT_NO_DA_WAIT
+On macOS, do not wait for Disk Arbitration to register the volume
+after mounting a file system on a proxy disk
+.Pq Sy com.apple.devdisk .
+.
 .\" Shared with zpool.8
 .It Sy ZFS_MODULE_TIMEOUT
 Time, in seconds, to wait for
