@@ -21,6 +21,7 @@
 #include <IOKit/IOLib.h>
 #include <sys/mutex.h>
 #include <sys/atomic.h>
+#include <sys/cmn_err.h>
 #include <mach/mach_types.h>
 #include <mach/kern_return.h>
 #include <kern/thread.h>
@@ -114,7 +115,7 @@ spl_wdlist_check(void *ignored)
 	struct leak *mp;
 	uint64_t prev_noe = gethrestime_sec(); /* we time in seconds */
 
-	printf("SPL: Mutex watchdog is alive\n");
+	spl_bootlog("SPL: Mutex watchdog is alive\n");
 
 	lck_mtx_lock((lck_mtx_t *)&mutex_list_mtx);
 
@@ -256,7 +257,7 @@ spl_mutex_subsystem_init(void)
 			if (mutex[i] != 0xAF)
 				break;
 
-		printf("SPL: %s:%d: mutex size is %u\n",
+		spl_bootlog("SPL: %s:%d: mutex size is %u\n",
 		    __func__, __LINE__, i+1);
 
 	}

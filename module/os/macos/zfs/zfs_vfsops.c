@@ -3079,7 +3079,7 @@ void
 zfs_init(void)
 {
 
-	printf("ZFS filesystem version: " ZPL_VERSION_STRING "\n");
+	spl_bootlog("ZFS filesystem version: " ZPL_VERSION_STRING "\n");
 
 	/*
 	 * Initialize .zfs directory structures
