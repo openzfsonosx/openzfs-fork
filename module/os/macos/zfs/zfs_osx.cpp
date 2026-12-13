@@ -186,7 +186,7 @@ org_openzfsonosx_zfs_zvol::start(IOService *provider)
 {
 	bool res = super::start(provider);
 
-	IOLog("ZFS: Loading module ... \n");
+	spl_bootlog("ZFS: Loading module ...\n");
 
 	if (!res)
 		return (res);
@@ -226,8 +226,8 @@ org_openzfsonosx_zfs_zvol::start(IOService *provider)
 
 					sysctlbyname("kern.hostid", NULL, NULL,
 					    &myhostid, sizeof (myhostid));
-					printf("ZFS: hostid set to %08x from "
-					    "UUID '%s'\n", myhostid,
+					spl_bootlog("ZFS: hostid set to %08x "
+					    "from UUID '%s'\n", myhostid,
 					    ioplatformuuidstr->
 					    getCStringNoCopy());
 				}
