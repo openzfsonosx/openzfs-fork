@@ -33,6 +33,15 @@
  *	    kstat.spl.misc.bootlog.verbose=0
  *
  * (like zfs dbgmsg, raw kstats only produce output while verbose is set)
+ *
+ * The messages are also passed to the zfs_dbgmsg ring once that exists,
+ * so that /dev/zfsdbgmsg shows them in place with everything else.
+ * zfs_dbgmsg_init() registers a sink with spl_bootlog_set_sink(): the
+ * lines already in the buffer are handed to it with the time at which
+ * each was logged, and every later message is handed to it as it is
+ * printed.  The ring purges its oldest entries as it fills, these
+ * included; the buffer here is not affected by that and keeps what it
+ * has for as long as the kext is loaded.
  */
 
 #include <sys/types.h>
@@ -41,6 +50,9 @@
 #include <sys/debug.h>
 #include <sys/kstat.h>
 #include <sys/mutex.h>
+#include <sys/time.h>
+#include <sys/atomic.h>
+#include <sys/condvar.h>
 #include <kern/clock.h>
 #include <stdarg.h>
 
@@ -62,6 +74,17 @@ static uint64_t spl_bootlog_dropped;
  */
 static volatile int spl_bootlog_busy;
 
+/*
+ * The sink is set and cleared under the same flag.  A message appended
+ * while there is no sink is in the buffer and is replayed when one is
+ * set; a message appended while there is one is passed to it by the
+ * writer, after the flag is released, as the sink may sleep.  So every
+ * message reaches the sink once.  spl_bootlog_sink_calls counts the
+ * writers that are on their way into the sink or inside it.
+ */
+static spl_bootlog_sink_t *spl_bootlog_sink;
+static volatile uint64_t spl_bootlog_sink_calls;
+
 static kstat_t *spl_bootlog_ksp;
 static kmutex_t spl_bootlog_kstat_lock;
 
@@ -78,9 +101,10 @@ spl_bootlog_unlock(void)
 	__atomic_clear(&spl_bootlog_busy, __ATOMIC_RELEASE);
 }
 
-static void
+static spl_bootlog_sink_t *
 spl_bootlog_append(const char *msg, size_t msglen)
 {
+	spl_bootlog_sink_t *sink;
 	char stamp[SPL_BOOTLOG_STAMP];
 	uint64_t ns;
 	size_t stamplen, need;
@@ -109,13 +133,19 @@ spl_bootlog_append(const char *msg, size_t msglen)
 		spl_bootlog_len += need;
 		spl_bootlog_msgs++;
 	}
+	sink = spl_bootlog_sink;
+	if (sink != NULL)
+		atomic_inc_64(&spl_bootlog_sink_calls);
 	spl_bootlog_unlock();
+
+	return (sink);
 }
 
 void
 spl_vbootlog(const char *fmt, va_list ap)
 {
 	char line[SPL_BOOTLOG_LINE];
+	spl_bootlog_sink_t *sink;
 	int n;
 
 	n = vsnprintf(line, sizeof (line), fmt, ap);
@@ -128,7 +158,14 @@ spl_vbootlog(const char *fmt, va_list ap)
 	}
 
 	printf("%s", line);
-	spl_bootlog_append(line, n);
+	sink = spl_bootlog_append(line, n);
+	if (sink != NULL) {
+		while (n > 0 && line[n - 1] == '\n')
+			line[--n] = '\0';
+		if (n > 0)
+			sink(line, NULL);
+		atomic_dec_64(&spl_bootlog_sink_calls);
+	}
 }
 
 void
@@ -139,6 +176,110 @@ spl_bootlog(const char *fmt, ...)
 	va_start(ap, fmt);
 	spl_vbootlog(fmt, ap);
 	va_end(ap);
+}
+
+/*
+ * Read the "[sec.usec] " that spl_bootlog_append() puts before a
+ * message.  Returns its length, or 0 if the line does not start with
+ * one (the second line of a message that had a newline inside).
+ */
+static size_t
+spl_bootlog_stamp(const char *p, size_t len, uint64_t *nsp)
+{
+	uint64_t sec = 0, usec = 0;
+	size_t i = 0, digits;
+
+	if (len == 0 || p[i++] != '[')
+		return (0);
+	while (i < len && p[i] == ' ')
+		i++;
+	for (digits = 0; i < len && p[i] >= '0' && p[i] <= '9'; i++, digits++)
+		sec = sec * 10 + (p[i] - '0');
+	if (digits == 0 || i >= len || p[i++] != '.')
+		return (0);
+	for (digits = 0; i < len && p[i] >= '0' && p[i] <= '9'; i++, digits++)
+		usec = usec * 10 + (p[i] - '0');
+	if (digits != 6 || i + 1 >= len || p[i] != ']' || p[i + 1] != ' ')
+		return (0);
+	*nsp = sec * NANOSEC + usec * 1000;
+	return (i + 2);
+}
+
+/*
+ * Hand the lines in [from, to) of the buffer to the sink, each with the
+ * wall-clock time that corresponds to its time since boot.  The text
+ * below spl_bootlog_len is never rewritten, so it is read unlocked.
+ */
+static void
+spl_bootlog_replay(spl_bootlog_sink_t *sink, size_t from, size_t to)
+{
+	char line[SPL_BOOTLOG_STAMP + SPL_BOOTLOG_LINE];
+	struct timespec now, ts;
+	uint64_t upns, wallns, stampns = 0;
+
+	gethrestime(&now);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &upns);
+	wallns = (uint64_t)now.tv_sec * NANOSEC + now.tv_nsec;
+
+	while (from < to) {
+		const char *p = spl_bootlog_buf + from;
+		size_t len = 0, skip;
+		uint64_t ago, t;
+
+		while (from + len < to && p[len] != '\n')
+			len++;
+		from += len + 1;
+
+		skip = spl_bootlog_stamp(p, len, &stampns);
+		p += skip;
+		len -= skip;
+		if (len == 0)
+			continue;
+		if (len > sizeof (line) - 1)
+			len = sizeof (line) - 1;
+		memcpy(line, p, len);
+		line[len] = '\0';
+
+		ago = (upns > stampns) ? upns - stampns : 0;
+		t = (wallns > ago) ? wallns - ago : 0;
+		ts.tv_sec = t / NANOSEC;
+		ts.tv_nsec = t % NANOSEC;
+		sink(line, &ts);
+	}
+}
+
+/*
+ * Set the function that gets a copy of every message, or clear it with
+ * NULL.  When one is set, what the buffer holds is replayed to it first
+ * (when != NULL in the sink); later messages come with when == NULL,
+ * meaning now.  The sink may sleep.  After clearing, no call into the
+ * old sink is running or will be made.
+ */
+void
+spl_bootlog_set_sink(spl_bootlog_sink_t *sink)
+{
+	size_t done = 0, len;
+
+	if (sink == NULL) {
+		spl_bootlog_lock();
+		spl_bootlog_sink = NULL;
+		spl_bootlog_unlock();
+		while (spl_bootlog_sink_calls != 0)
+			delay(MAX(hz / 100, 1));
+		return;
+	}
+
+	for (;;) {
+		spl_bootlog_lock();
+		len = spl_bootlog_len;
+		if (done == len)
+			spl_bootlog_sink = sink;
+		spl_bootlog_unlock();
+		if (done == len)
+			break;
+		spl_bootlog_replay(sink, done, len);
+		done = len;
+	}
 }
 
 static int

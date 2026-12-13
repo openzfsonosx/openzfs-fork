@@ -40,6 +40,8 @@ kstat_t *zfs_dbgmsg_kstat;
 
 int zfs_dbgmsg_enable = 1;
 
+static spl_bootlog_sink_t zfs_dbgmsg_bootlog;
+
 static int
 zfs_dbgmsg_headers(char *buf, size_t size)
 {
@@ -510,6 +512,8 @@ zfs_dbgmsg_init(void)
 	}
 
 	zdd_init();
+
+	spl_bootlog_set_sink(zfs_dbgmsg_bootlog);
 }
 
 void
@@ -517,6 +521,7 @@ zfs_dbgmsg_fini(void)
 {
 	zfs_dbgmsg_t *zdm;
 
+	spl_bootlog_set_sink(NULL);
 	zdd_fini();
 
 	if (zfs_dbgmsg_kstat)
@@ -560,8 +565,8 @@ __set_error(const char *file, const char *func, int line, int err)
  * we have a utility function that we can watch with
  * sudo dtrace -qn '__zfs_dbgmsg:entry{printf("%s\n", stringof(arg0));}'
  */
-noinline void
-__zfs_dbgmsg(char *buf)
+static void
+zfs_dbgmsg_add(const char *buf, const struct timespec *when)
 {
 	int size = sizeof (zfs_dbgmsg_t) + strlen(buf);
 	zfs_dbgmsg_t *zdm = kmem_zalloc(size, KM_SLEEP);
@@ -570,8 +575,15 @@ __zfs_dbgmsg(char *buf)
 	strlcpy(zdm->zdm_msg, buf, size);
 
 	mutex_enter(&zfs_dbgmsgs_lock);
-	/* Stamped under the lock, so seq and time rise together. */
-	gethrestime(&ts);
+	/*
+	 * Stamped under the lock, so seq and time rise together.  Only
+	 * the replay of the SPL boot log brings its own, earlier times,
+	 * and that is done before anything else is logged.
+	 */
+	if (when != NULL)
+		ts = *when;
+	else
+		gethrestime(&ts);
 	zdm->zdm_timestamp = ts.tv_sec;
 	zdm->zdm_nsec = ts.tv_nsec;
 	zdm->zdm_seq = zfs_dbgmsg_next_seq++;
@@ -581,6 +593,29 @@ __zfs_dbgmsg(char *buf)
 	if (zdd_nopen > 0)
 		cv_broadcast(&zfs_dbgmsgs_cv);
 	mutex_exit(&zfs_dbgmsgs_lock);
+}
+
+noinline void
+__zfs_dbgmsg(char *buf)
+{
+	zfs_dbgmsg_add(buf, NULL);
+}
+
+/*
+ * The SPL boot log's messages (spl_bootlog(), kstat.spl.misc.bootlog)
+ * are logged here as well: those from before this ring existed with the
+ * time at which they were printed (when != NULL), later ones as they
+ * come.
+ */
+static void
+zfs_dbgmsg_bootlog(const char *msg, const struct timespec *when)
+{
+	if (!zfs_dbgmsg_enable)
+		return;
+	if (when != NULL)
+		zfs_dbgmsg_add(msg, when);
+	else
+		__zfs_dbgmsg((char *)(uintptr_t)msg);
 }
 
 void
