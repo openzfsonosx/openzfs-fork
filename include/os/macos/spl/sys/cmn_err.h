@@ -47,6 +47,9 @@ extern "C" {
 #endif
 extern void spl_bootlog(const char *, ...) __printflike(1, 2);
 extern void spl_vbootlog(const char *, __va_list) __printflike(1, 0);
+struct timespec;
+typedef void spl_bootlog_sink_t(const char *, const struct timespec *);
+extern void spl_bootlog_set_sink(spl_bootlog_sink_t *);
 extern void spl_bootlog_kstat_init(void);
 extern void spl_bootlog_kstat_fini(void);
 #ifdef __cplusplus
