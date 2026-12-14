@@ -2821,6 +2821,16 @@ zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 		    &ctime, sizeof (ctime));
 		zfs_tstamp_update_setup(zp, CONTENT_MODIFIED, mtime, ctime);
 		ZFS_PERSIST_SEQ(zp, bulk, count);
+	} else if (mask == ATTR_ATIME) {
+		/*
+		 * Only the access time is set, and it is in the bulk
+		 * update already.  XNU sends this from mmap(2) (and from
+		 * utimensat(2) with UTIME_OMIT), so treating it as a
+		 * change of state gave a file that was only mapped for
+		 * reading a new ctime and ZFS_ARCHIVE.  Like APFS and
+		 * HFS+, leave ctime alone.
+		 */
+		zp->z_atime_dirty = 0;
 	} else if (mask != 0) {
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_CTIME(zfsvfs), NULL,
 		    &ctime, sizeof (ctime));
