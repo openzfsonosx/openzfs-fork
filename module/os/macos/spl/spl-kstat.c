@@ -502,7 +502,7 @@ kstat_handle_raw SYSCTL_HANDLER_ARGS
 	(void) ksp->ks_update(ksp, KSTAT_READ);
 
 	ksp->ks_raw_bufsize = PAGE_SIZE;
-	ksp->ks_raw_buf = IOMallocAligned(PAGE_SIZE, PAGE_SIZE);
+	ksp->ks_raw_buf = IOMalloc(ksp->ks_raw_bufsize);
 
 	n = 0;
 	has_header = (ksp->ks_raw_ops.headers ||
@@ -543,7 +543,8 @@ restart:
 		}
 		n++;
 	}
-	IOFreeAligned(ksp->ks_raw_buf, PAGE_SIZE);
+	IOFree(ksp->ks_raw_buf, ksp->ks_raw_bufsize);
+	ksp->ks_raw_buf = NULL;
 	mutex_exit(ksp->ks_lock);
 	rc = SYSCTL_OUT(req, sbuf_data(sb), sbuf_len(sb));
 	sbuf_delete(sb);
