@@ -55,6 +55,29 @@ extern int zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num,
 
 
 /*
+ * Where a file is: three things in a znode say it, and they are not
+ * the same thing.
+ *
+ * SA_ZPL_PARENT (on disk): one directory.  create, link and rename set
+ *	it to the directory of the name they make.  For a file with names
+ *	in several directories it is the one of the name made last, and it
+ *	can name a directory that no longer holds the file.
+ * z_name_cache, z_finder_parentid (z_lock): the name last looked up, and
+ *	for a file that has, or had, several names the directory it was
+ *	looked up in.  vget and getattr report them.  Empty or 0 means not
+ *	known: the user searches the parent.  A remove or rename of that
+ *	name clears them.
+ * z_link_parent, z_link_name (z_lock; the name is allocated, and whoever
+ *	sets the pointer to NULL owns the string): a name the file had
+ *	before the last link to another directory was made, or, with the
+ *	name NULL, just another directory it was seen in.  A hint only:
+ *	checked against the directory before it is used, to put the parent
+ *	right when the name it points at is removed.
+ *
+ * None of the last four outlive the znode.
+ */
+
+/*
  * Directory entry locks control access to directory entries.
  * They are used to protect creates, deletes, and renames.
  * Each directory znode has a mutex and a list of locked names.

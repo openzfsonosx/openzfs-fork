@@ -2548,6 +2548,7 @@ zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 	uint64_t parent = 0, lparent;
 	char *lname;
 	dmu_tx_t *tx;
+	zfs_dirlock_t *dl;
 	boolean_t fixed = B_FALSE;
 
 	if (vp == NULL || dvp == NULL)
@@ -2577,22 +2578,37 @@ zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 	    zfs_zget(zfsvfs, lparent, &ldzp) == 0) {
 		if (vnode_isdir(ZTOV(ldzp)) && !ldzp->z_unlinked &&
 		    !(ldzp->z_pflags & ZFS_XATTR) &&
-		    zfs_dirlook(ldzp, lname, &xzp, 0, NULL, NULL) == 0) {
+		    zfs_dirent_lock(&dl, ldzp, lname, &xzp,
+		    ZEXISTS | ZSHARED, NULL, NULL) == 0) {
+			/*
+			 * The entry is locked, so it stays this file's
+			 * until the parent is stored.  A link made in the
+			 * meantime has set a parent of its own, which is
+			 * the better one: store ours only over the one that
+			 * was found wanting.
+			 */
 			if (xzp == zp) {
 				tx = dmu_tx_create(zfsvfs->z_os);
 				dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
 				if (dmu_tx_assign(tx, DMU_TX_WAIT) == 0) {
 					mutex_enter(&zp->z_lock);
-					(void) sa_update(zp->z_sa_hdl,
-					    SA_ZPL_PARENT(zfsvfs), &lparent,
-					    sizeof (lparent), tx);
+					if (sa_lookup(zp->z_sa_hdl,
+					    SA_ZPL_PARENT(zfsvfs), &parent,
+					    sizeof (parent)) == 0 &&
+					    parent == dzp->z_id) {
+						(void) sa_update(zp->z_sa_hdl,
+						    SA_ZPL_PARENT(zfsvfs),
+						    &lparent,
+						    sizeof (lparent), tx);
+						fixed = B_TRUE;
+					}
 					mutex_exit(&zp->z_lock);
 					dmu_tx_commit(tx);
-					fixed = B_TRUE;
 				} else {
 					dmu_tx_abort(tx);
 				}
 			}
+			zfs_dirent_unlock(dl);
 			VN_RELE(ZTOV(xzp));
 		}
 		VN_RELE(ZTOV(ldzp));
