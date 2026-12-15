@@ -281,6 +281,9 @@ zfsctl_vnode_alloc(zfsvfs_t *zfsvfs, uint64_t id,
 	ZFS_TIME_ENCODE(&now, zp->z_atime);
 
 	zp->z_snap_mount_time = 0; /* Allow automount attempt */
+	/* Not set by the cache constructor; the buffer may be a reused one */
+	zp->z_link_parent = 0;
+	zp->z_link_name = NULL;
 
 	strlcpy(zp->z_name_cache, name, sizeof (zp->z_name_cache));
 
