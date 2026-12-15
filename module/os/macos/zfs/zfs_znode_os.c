@@ -142,6 +142,7 @@ zfs_znode_cache_constructor(void *buf, void *arg, int kmflags)
 	znode_t *zp = buf;
 
 	POINTER_INVALIDATE(&zp->z_zfsvfs);
+	zp->z_link_name = NULL;
 
 	list_link_init(&zp->z_link_node);
 
@@ -563,6 +564,8 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	zp->z_size = 0;
 	zp->z_name_cache[0] = 0;
 	zp->z_finder_parentid = 0;
+	zp->z_link_parent = 0;
+	zp->z_link_name = NULL;
 	zp->z_finder_hardlink = FALSE;
 	zp->z_skip_truncate_undo_decmpfs = B_FALSE;
 	zp->z_suspended = B_FALSE;
@@ -1507,6 +1510,11 @@ zfs_znode_free(znode_t *zp)
 	if (zp->z_xattr_cached) {
 		nvlist_free(zp->z_xattr_cached);
 		zp->z_xattr_cached = NULL;
+	}
+
+	if (zp->z_link_name != NULL) {
+		kmem_strfree(zp->z_link_name);
+		zp->z_link_name = NULL;
 	}
 
 	ASSERT(zp->z_sa_hdl == NULL);

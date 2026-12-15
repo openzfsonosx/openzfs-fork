@@ -1924,6 +1924,9 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/log_spacemap/log_spacemap_flushall.ksh \
 	functional/log_spacemap/log_spacemap_import_logs.ksh \
 	functional/log_spacemap/log_spacemap_verify_weight.ksh \
+	functional/macos_fileid/cleanup.ksh \
+	functional/macos_fileid/macos_fileid_001_pos.ksh \
+	functional/macos_fileid/setup.ksh \
 	functional/macos_spotlight/cleanup.ksh \
 	functional/macos_spotlight/macos_spotlight_001_pos.ksh \
 	functional/macos_spotlight/macos_spotlight_002_pos.ksh \

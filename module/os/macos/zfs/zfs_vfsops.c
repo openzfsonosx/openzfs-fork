@@ -2539,6 +2539,68 @@ zfs_vfs_unmount(struct mount *mp, int mntflags, vfs_context_t context)
 	return (0);
 }
 
+/*
+ * The file is not in the directory its parent attribute names.  That is
+ * what is left when a file had names in two directories and the name made
+ * last was removed: link(2) moved the one parent to that name's directory.
+ * Try the other directory this znode was seen in (z_link_parent, kept by
+ * zfs_vnop_link and zfs_vnop_lookup).  When the file is there, name the
+ * vnode after it and set the parent attribute right, so that getattr,
+ * which is where the path's directory comes from, and later users find it
+ * too.  Returns 0 with the name in 'name'.
+ */
+static int
+zfs_vget_link_parent(zfsvfs_t *zfsvfs, znode_t *zp, vnode_t *vp, char *name)
+{
+	uint64_t parent = zp->z_link_parent;
+	znode_t *dzp;
+	dmu_tx_t *tx;
+	int err;
+
+	if (parent == 0 || !vnode_isreg(vp))
+		return (SET_ERROR(ENOENT));
+
+	/* The directory may be long gone, and its number another object's */
+	if (zfs_zget(zfsvfs, parent, &dzp) != 0)
+		return (SET_ERROR(ENOENT));
+
+	if (!vnode_isdir(ZTOV(dzp)) || dzp->z_unlinked ||
+	    (dzp->z_pflags & ZFS_XATTR))
+		err = SET_ERROR(ENOENT);
+	else
+		err = zap_value_search(zfsvfs->z_os, parent, zp->z_id,
+		    ZFS_DIRENT_OBJ(-1ULL), name, MAXPATHLEN);
+
+	if (err == 0) {
+		dprintf("vget: '%s' found in other parent %llu\n", name,
+		    parent);
+		vnode_update_identity(vp, NULL, name, strlen(name), 0,
+		    VNODE_UPDATE_NAME);
+		mutex_enter(&zp->z_lock);
+		strlcpy(zp->z_name_cache, name, MAXPATHLEN);
+		zp->z_finder_parentid = parent;
+		mutex_exit(&zp->z_lock);
+
+		if (!zfs_is_readonly(zfsvfs)) {
+			tx = dmu_tx_create(zfsvfs->z_os);
+			dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
+			if (dmu_tx_assign(tx, DMU_TX_WAIT) == 0) {
+				mutex_enter(&zp->z_lock);
+				(void) sa_update(zp->z_sa_hdl,
+				    SA_ZPL_PARENT(zfsvfs), &parent,
+				    sizeof (parent), tx);
+				mutex_exit(&zp->z_lock);
+				dmu_tx_commit(tx);
+			} else {
+				dmu_tx_abort(tx);
+			}
+		}
+	}
+
+	VN_RELE(ZTOV(dzp));
+	return (err);
+}
+
 static int
 zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 {
@@ -2663,7 +2725,8 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 				vnode_update_identity(*vpp, NULL, name,
 				    strlen(name), 0,
 				    VNODE_UPDATE_NAME);
-			} else {
+			} else if (zfs_vget_link_parent(zfsvfs, zp, *vpp,
+			    name) != 0) {
 				dprintf("vget: unable to get name for %llu\n",
 				    zp->z_id);
 			} // !zap_search

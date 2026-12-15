@@ -71,6 +71,8 @@ extern int zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num,
 	boolean_t		z_is_mapped;		\
 	uint32_t		z_document_id;		\
 	uint64_t		z_finder_parentid;	\
+	uint64_t		z_link_parent;	\
+	char			*z_link_name;	\
 	boolean_t		z_finder_hardlink;	\
 	uint64_t		z_write_gencount;	\
 	char			z_name_cache[MAXPATHLEN];	\

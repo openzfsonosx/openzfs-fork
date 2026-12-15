@@ -1737,6 +1737,11 @@ static void zfs_cache_name(struct vnode *vp, struct vnode *dvp, char *filename)
 	if (zp != NULL) {
 		if (((zp->z_links > 1) || (zp->z_finder_hardlink)) &&
 		    (IFTOVT((mode_t)zp->z_mode) == VREG) && dvp) {
+			/* Seen in two directories: keep the other one */
+			if (zp->z_finder_parentid != 0 &&
+			    zp->z_finder_parentid != VTOZ(dvp)->z_id &&
+			    zp->z_link_name == NULL)
+				zp->z_link_parent = zp->z_finder_parentid;
 			zp->z_finder_parentid = VTOZ(dvp)->z_id;
 		}
 	}
@@ -2490,6 +2495,125 @@ zfs_vnop_create(struct vnop_create_args *ap)
 }
 
 
+/*
+ * A name of vp was removed and the file lives on under another name.
+ * vnop_lookup cached the name in the znode (zfs_cache_name), and the lookup
+ * done for the removal made that the name now gone. Left there, it is what
+ * zfs_vfs_vget and getattr hand out as the file's name, so that a path built
+ * from the file id (/.vol/<dev>/<id>, fsgetpath, F_GETPATH) names an entry
+ * that does not exist. Forget it; the next user searches the parent
+ * directory. Where names are folded or normalised the spelling cached may
+ * differ from the one removed, so there the parent alone decides: forgetting
+ * a name that is still good costs only that search.
+ */
+static void
+zfs_forget_removed_name(struct vnode *vp, struct vnode *dvp, const char *name)
+{
+	znode_t *zp, *dzp;
+	zfsvfs_t *zfsvfs;
+
+	if (vp == NULL || dvp == NULL || name == NULL)
+		return;
+	zp = VTOZ(vp);
+	dzp = VTOZ(dvp);
+	if (zp == NULL || dzp == NULL || zfsctl_is_node(vp))
+		return;
+	zfsvfs = zp->z_zfsvfs;
+
+	mutex_enter(&zp->z_lock);
+	if (zp->z_name_cache[0] != 0 &&
+	    (zp->z_finder_parentid == 0 ||
+	    zp->z_finder_parentid == dzp->z_id) &&
+	    (zfsvfs->z_case != ZFS_CASE_SENSITIVE || zfsvfs->z_norm != 0 ||
+	    strcmp(zp->z_name_cache, name) == 0)) {
+		zp->z_name_cache[0] = 0;
+		zp->z_finder_parentid = 0;
+	}
+	mutex_exit(&zp->z_lock);
+}
+
+/*
+ * A name of vp was removed from dvp, and dvp is the directory the file's
+ * one parent attribute names.  If the file has no other name there the
+ * attribute now leads nowhere, and nothing on disk says where the file is.
+ * zfs_vnop_link() kept the name the file had before the last link was
+ * made; if that entry is still the file, make its directory the parent.
+ * A lookup of one name, so the cost does not grow with the directory.
+ */
+static void
+zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
+{
+	znode_t *zp, *dzp, *ldzp, *xzp = NULL;
+	zfsvfs_t *zfsvfs;
+	uint64_t parent = 0, lparent;
+	char *lname;
+	dmu_tx_t *tx;
+	boolean_t fixed = B_FALSE;
+
+	if (vp == NULL || dvp == NULL)
+		return;
+	zp = VTOZ(vp);
+	dzp = VTOZ(dvp);
+	if (zp == NULL || dzp == NULL || zp->z_link_name == NULL)
+		return;
+	zfsvfs = zp->z_zfsvfs;
+
+	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
+		return;
+
+	if (zp->z_unlinked || sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
+	    &parent, sizeof (parent)) != 0 || parent != dzp->z_id) {
+		zfs_exit(zfsvfs, FTAG);
+		return;
+	}
+
+	mutex_enter(&zp->z_lock);
+	lparent = zp->z_link_parent;
+	lname = zp->z_link_name;
+	zp->z_link_name = NULL;
+	mutex_exit(&zp->z_lock);
+
+	if (lname != NULL && lparent != 0 && lparent != dzp->z_id &&
+	    zfs_zget(zfsvfs, lparent, &ldzp) == 0) {
+		if (vnode_isdir(ZTOV(ldzp)) && !ldzp->z_unlinked &&
+		    !(ldzp->z_pflags & ZFS_XATTR) &&
+		    zfs_dirlook(ldzp, lname, &xzp, 0, NULL, NULL) == 0) {
+			if (xzp == zp) {
+				tx = dmu_tx_create(zfsvfs->z_os);
+				dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
+				if (dmu_tx_assign(tx, DMU_TX_WAIT) == 0) {
+					mutex_enter(&zp->z_lock);
+					(void) sa_update(zp->z_sa_hdl,
+					    SA_ZPL_PARENT(zfsvfs), &lparent,
+					    sizeof (lparent), tx);
+					mutex_exit(&zp->z_lock);
+					dmu_tx_commit(tx);
+					fixed = B_TRUE;
+				} else {
+					dmu_tx_abort(tx);
+				}
+			}
+			VN_RELE(ZTOV(xzp));
+		}
+		VN_RELE(ZTOV(ldzp));
+	}
+
+	/*
+	 * Other names may remain in dvp; it is now the directory the
+	 * parent does not name, should vget have to search for the file.
+	 */
+	if (fixed) {
+		mutex_enter(&zp->z_lock);
+		if (zp->z_link_name == NULL)
+			zp->z_link_parent = dzp->z_id;
+		mutex_exit(&zp->z_lock);
+	}
+	if (lname != NULL)
+		kmem_strfree(lname);
+
+	zfs_exit(zfsvfs, FTAG);
+}
+
 static int zfs_remove_hardlink(struct vnode *vp, struct vnode *dvp, char *name)
 {
 	/*
@@ -2685,6 +2809,9 @@ zfs_vnop_remove(struct vnop_remove_args *ap)
 		zfs_remove_hardlink(ap->a_vp,
 		    ap->a_dvp,
 		    ap->a_cnp->cn_nameptr);
+		zfs_forget_removed_name(ap->a_vp, ap->a_dvp,
+		    ap->a_cnp->cn_nameptr);
+		zfs_remove_fix_parent(ap->a_vp, ap->a_dvp);
 	} else {
 		dprintf("%s error %d\n", __func__, error);
 	}
@@ -3203,6 +3330,8 @@ zfs_vnop_rename(struct vnop_rename_args *ap)
 							ap->a_tcnp->cn_nameptr);
 		if (ap->a_tvp) {
 			cache_purge(ap->a_tvp);
+			/* It lost a name, as in zfs_vnop_remove() */
+			zfs_remove_fix_parent(ap->a_tvp, ap->a_tdvp);
 		}
 
 #ifdef __APPLE__
@@ -3294,6 +3423,9 @@ zfs_vnop_renamex(struct vnop_renamex_args *ap)
 							ap->a_tcnp->cn_nameptr);
 		if (ap->a_tvp) {
 			cache_purge(ap->a_tvp);
+			/* It lost a name, as in zfs_vnop_remove() */
+			if (!(rflags & RENAME_EXCHANGE))
+				zfs_remove_fix_parent(ap->a_tvp, ap->a_tdvp);
 		}
 
 		if (rflags & RENAME_EXCHANGE) {
@@ -3453,9 +3585,45 @@ zfs_vnop_link(struct vnop_link_args *ap)
 	 * extern int zfs_link(struct vnode *tdvp, struct vnode *svp,
 	 *     char *name, cred_t *cr, caller_context_t *ct, int flags);
 	 */
+	/*
+	 * zfs_link() makes the new name's directory the file's one parent.
+	 * Keep the old one, and the name the file has there: should the new
+	 * name be the one that is removed, zfs_vnop_remove() puts the parent
+	 * back, or failing that zfs_vfs_vget() searches the old directory.
+	 */
+	znode_t *szp = VTOZ(ap->a_vp);
+	zfsvfs_t *zfsvfs = szp->z_zfsvfs;
+	uint64_t oparent = 0;
+	char *oname = NULL;
+	const char *vname = vnode_getname(ap->a_vp);
+
+	if (szp->z_name_cache[0] != 0)
+		oname = kmem_strdup(szp->z_name_cache);
+	else if (vname != NULL)
+		oname = kmem_strdup(vname);
+	if (vname != NULL)
+		vnode_putname(vname);
+
+	if (zfs_enter_verify_zp(zfsvfs, szp, FTAG) == 0) {
+		if (sa_lookup(szp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
+		    &oparent, sizeof (oparent)) != 0)
+			oparent = 0;
+		zfs_exit(zfsvfs, FTAG);
+	}
+
 	error = zfs_link(VTOZ(ap->a_tdvp), VTOZ(ap->a_vp),
 		ap->a_cnp->cn_nameptr, cr, 0);
 	if (!error) {
+		if (oparent != 0 && oparent != VTOZ(ap->a_tdvp)->z_id) {
+			char *old;
+
+			mutex_enter(&szp->z_lock);
+			old = szp->z_link_name;
+			szp->z_link_parent = oparent;
+			szp->z_link_name = oname;
+			mutex_exit(&szp->z_lock);
+			oname = old;
+		}
 		// Set source vnode to multipath too, zfs_get_vnode()
 		// handles the target
 		vnode_setmultipath(ap->a_vp);
@@ -3468,6 +3636,8 @@ zfs_vnop_link(struct vnop_link_args *ap)
 	} else {
 		dprintf("%s error %d\n", __func__, error);
 	}
+	if (oname != NULL)
+		kmem_strfree(oname);
 
 	return (error);
 }
