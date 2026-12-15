@@ -3593,18 +3593,33 @@ zfs_vnop_link(struct vnop_link_args *ap)
 	 */
 	znode_t *szp = VTOZ(ap->a_vp);
 	zfsvfs_t *zfsvfs = szp->z_zfsvfs;
-	uint64_t oparent = 0;
-	char *oname = NULL;
+	uint64_t oparent = 0, fparent = 0;
+	char *oname = NULL, *cname;
 	const char *vname = vnode_getname(ap->a_vp);
 
-	if (szp->z_name_cache[0] != 0)
-		oname = kmem_strdup(szp->z_name_cache);
+	/*
+	 * The cached name is rewritten under z_lock by lookups; take a
+	 * copy under it, and with it the directory it was looked up in,
+	 * which is kept for a file that has links already.
+	 */
+	cname = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+	mutex_enter(&szp->z_lock);
+	strlcpy(cname, szp->z_name_cache, MAXPATHLEN);
+	if (cname[0] != 0 && szp->z_links > 1)
+		fparent = szp->z_finder_parentid;
+	mutex_exit(&szp->z_lock);
+
+	if (cname[0] != 0)
+		oname = kmem_strdup(cname);
 	else if (vname != NULL)
 		oname = kmem_strdup(vname);
+	kmem_free(cname, MAXPATHLEN);
 	if (vname != NULL)
 		vnode_putname(vname);
 
-	if (zfs_enter_verify_zp(zfsvfs, szp, FTAG) == 0) {
+	if (fparent != 0) {
+		oparent = fparent;
+	} else if (zfs_enter_verify_zp(zfsvfs, szp, FTAG) == 0) {
 		if (sa_lookup(szp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
 		    &oparent, sizeof (oparent)) != 0)
 			oparent = 0;

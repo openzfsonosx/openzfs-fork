@@ -386,6 +386,24 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 			hardlinks_t *searchnode, *findnode;
 			avl_index_t loc;
 
+			/*
+			 * The link id goes by the name.  Without one (it is
+			 * forgotten when another name of the file is removed
+			 * or renamed) each call made a new id that nothing
+			 * could resolve; find the name the file has under its
+			 * parent first.
+			 */
+			if (zp->z_name_cache[0] == 0) {
+				char *nm = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+
+				if (zap_value_search(zfsvfs->z_os, parent,
+				    zp->z_id, ZFS_DIRENT_OBJ(-1ULL), nm,
+				    MAXPATHLEN) == 0)
+					strlcpy(zp->z_name_cache, nm,
+					    MAXPATHLEN);
+				kmem_free(nm, MAXPATHLEN);
+			}
+
 			// If we don't have a linkid, make one.
 			searchnode = kmem_alloc(sizeof (hardlinks_t), KM_SLEEP);
 			searchnode->hl_parent =

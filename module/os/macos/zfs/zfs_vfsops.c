@@ -2555,6 +2555,7 @@ zfs_vget_link_parent(zfsvfs_t *zfsvfs, znode_t *zp, vnode_t *vp, char *name)
 	uint64_t parent = zp->z_link_parent;
 	znode_t *dzp;
 	dmu_tx_t *tx;
+	boolean_t stored = B_FALSE;
 	int err;
 
 	if (parent == 0 || !vnode_isreg(vp))
@@ -2576,24 +2577,33 @@ zfs_vget_link_parent(zfsvfs_t *zfsvfs, znode_t *zp, vnode_t *vp, char *name)
 		    parent);
 		vnode_update_identity(vp, NULL, name, strlen(name), 0,
 		    VNODE_UPDATE_NAME);
-		mutex_enter(&zp->z_lock);
-		strlcpy(zp->z_name_cache, name, MAXPATHLEN);
-		zp->z_finder_parentid = parent;
-		mutex_exit(&zp->z_lock);
 
+		/*
+		 * A lookup by id must not wait for a transaction, on a
+		 * suspended pool least of all.  If none is to be had now,
+		 * leave the name uncached so that the next vget tries
+		 * again.
+		 */
 		if (!zfs_is_readonly(zfsvfs)) {
 			tx = dmu_tx_create(zfsvfs->z_os);
 			dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
-			if (dmu_tx_assign(tx, DMU_TX_WAIT) == 0) {
+			if (dmu_tx_assign(tx, DMU_TX_NOWAIT) == 0) {
 				mutex_enter(&zp->z_lock);
 				(void) sa_update(zp->z_sa_hdl,
 				    SA_ZPL_PARENT(zfsvfs), &parent,
 				    sizeof (parent), tx);
 				mutex_exit(&zp->z_lock);
 				dmu_tx_commit(tx);
+				stored = B_TRUE;
 			} else {
 				dmu_tx_abort(tx);
 			}
+		}
+		if (stored || zfs_is_readonly(zfsvfs)) {
+			mutex_enter(&zp->z_lock);
+			strlcpy(zp->z_name_cache, name, MAXPATHLEN);
+			zp->z_finder_parentid = parent;
+			mutex_exit(&zp->z_lock);
 		}
 	}
 
