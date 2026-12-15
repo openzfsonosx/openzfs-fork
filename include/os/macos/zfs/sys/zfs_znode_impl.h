@@ -73,9 +73,13 @@ extern int zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num,
  *	name NULL, just another directory it was seen in.  A hint only:
  *	checked against the directory before it is used, to put the parent
  *	right when the name it points at is removed.
+ * z_link_dirs (z_lock): the last few other directories the file was seen
+ *	or linked in, newest first, 0 for none.  Hints too: when the kept
+ *	name is of no use these directories are searched for the file.
  *
- * None of the last four outlive the znode.
+ * Only the first outlives the znode.
  */
+#define	ZFS_LINK_DIRS	4
 
 /*
  * Directory entry locks control access to directory entries.
@@ -96,6 +100,7 @@ extern int zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num,
 	uint64_t		z_finder_parentid;	\
 	uint64_t		z_link_parent;	\
 	char			*z_link_name;	\
+	uint64_t		z_link_dirs[ZFS_LINK_DIRS];	\
 	boolean_t		z_finder_hardlink;	\
 	uint64_t		z_write_gencount;	\
 	char			z_name_cache[MAXPATHLEN];	\

@@ -116,6 +116,7 @@ zfs_neverindex_alloc(zfsvfs_t *zfsvfs, struct vnode *dvp)
 	zp->z_finder_parentid = 0;
 	zp->z_link_parent = 0;
 	zp->z_link_name = NULL;
+	memset(zp->z_link_dirs, 0, sizeof (zp->z_link_dirs));
 	zp->z_finder_hardlink = B_FALSE;
 	zp->z_document_id = 0;
 	zp->z_snap_mount_time = 0;

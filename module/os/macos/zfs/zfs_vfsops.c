@@ -2543,8 +2543,9 @@ zfs_vfs_unmount(struct mount *mp, int mntflags, vfs_context_t context)
  * The file is not in the directory its parent attribute names.  That is
  * what is left when a file had names in two directories and the name made
  * last was removed: link(2) moved the one parent to that name's directory.
- * Try the other directory this znode was seen in (z_link_parent, kept by
- * zfs_vnop_link and zfs_vnop_lookup).  When the file is there, name the
+ * Try the other directories this znode was seen in (z_link_parent and
+ * z_link_dirs, kept by zfs_vnop_link and zfs_vnop_lookup).  When the
+ * file is in one, name the
  * vnode after it and set the parent attribute right, so that getattr,
  * which is where the path's directory comes from, and later users find it
  * too.  Returns 0 with the name in 'name'.
@@ -2552,25 +2553,40 @@ zfs_vfs_unmount(struct mount *mp, int mntflags, vfs_context_t context)
 static int
 zfs_vget_link_parent(zfsvfs_t *zfsvfs, znode_t *zp, vnode_t *vp, char *name)
 {
-	uint64_t parent = zp->z_link_parent;
+	uint64_t cand[ZFS_LINK_DIRS + 1], parent = 0;
 	znode_t *dzp;
 	dmu_tx_t *tx;
 	boolean_t stored = B_FALSE;
-	int err;
+	int i, err = ENOENT;
 
-	if (parent == 0 || !vnode_isreg(vp))
+	if (!vnode_isreg(vp))
 		return (SET_ERROR(ENOENT));
 
-	/* The directory may be long gone, and its number another object's */
-	if (zfs_zget(zfsvfs, parent, &dzp) != 0)
-		return (SET_ERROR(ENOENT));
+	mutex_enter(&zp->z_lock);
+	cand[0] = zp->z_link_parent;
+	memcpy(&cand[1], zp->z_link_dirs, sizeof (zp->z_link_dirs));
+	mutex_exit(&zp->z_lock);
 
-	if (!vnode_isdir(ZTOV(dzp)) || dzp->z_unlinked ||
-	    (dzp->z_pflags & ZFS_XATTR))
-		err = SET_ERROR(ENOENT);
-	else
-		err = zap_value_search(zfsvfs->z_os, parent, zp->z_id,
-		    ZFS_DIRENT_OBJ(-1ULL), name, MAXPATHLEN);
+	for (i = 0; i <= ZFS_LINK_DIRS; i++) {
+		if (cand[i] == 0 || (i > 0 && cand[i] == cand[0]))
+			continue;
+
+		/* The directory may be long gone, its number another's */
+		if (zfs_zget(zfsvfs, cand[i], &dzp) != 0)
+			continue;
+		if (!vnode_isdir(ZTOV(dzp)) || dzp->z_unlinked ||
+		    (dzp->z_pflags & ZFS_XATTR))
+			err = SET_ERROR(ENOENT);
+		else
+			err = zap_value_search(zfsvfs->z_os, cand[i],
+			    zp->z_id, ZFS_DIRENT_OBJ(-1ULL), name,
+			    MAXPATHLEN);
+		VN_RELE(ZTOV(dzp));
+		if (err == 0) {
+			parent = cand[i];
+			break;
+		}
+	}
 
 	if (err == 0) {
 		dprintf("vget: '%s' found in other parent %llu\n", name,
@@ -2607,7 +2623,6 @@ zfs_vget_link_parent(zfsvfs_t *zfsvfs, znode_t *zp, vnode_t *vp, char *name)
 		}
 	}
 
-	VN_RELE(ZTOV(dzp));
 	return (err);
 }
 

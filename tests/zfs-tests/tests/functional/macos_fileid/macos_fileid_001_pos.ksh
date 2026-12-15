@@ -30,10 +30,12 @@
 # to; with three names remove the first.  With the names in two
 # directories remove none, or the older name, or rename another file
 # over it, or remove the newer, or the newer and then move the older to
-# a third directory.  Each time read the file through /.vol before
-# anything looks up a remaining name.  Read the last two
-# again after the pool was exported and imported, and a third file, made
-# like the first of the two, only then.
+# a third directory.  With the names in three directories remove two,
+# so that the oldest or the middle one is left.  Each time read the file
+# through /.vol before anything looks up a remaining name.  Read the
+# last two of the files with names in two directories again after the
+# pool was exported and imported, and a third file, made like the first
+# of the two, only then.
 #
 
 verify_runnable "global"
@@ -114,6 +116,20 @@ log_must ln $DIR/a/t10 $DIR/b/f10
 echo x > $DIR/a/o10
 log_must mv $DIR/a/o10 $DIR/a/t10
 check_byid "older name replaced by a rename, newer in another directory"
+
+new_file $DIR/a/t12
+log_must ln $DIR/a/t12 $DIR/b/f12
+log_must ln $DIR/a/t12 $DIR/c/g12
+log_must rm $DIR/a/t12
+log_must rm $DIR/c/g12
+check_byid "three directories, oldest and newest names removed"
+
+new_file $DIR/a/t13
+log_must ln $DIR/a/t13 $DIR/b/f13
+log_must ln $DIR/b/f13 $DIR/c/g13
+log_must rm $DIR/c/g13
+log_must rm $DIR/b/f13
+check_byid "three directories, newest and middle names removed"
 
 new_file $DIR/a/t7
 log_must ln $DIR/a/t7 $DIR/b/f7

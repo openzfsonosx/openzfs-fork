@@ -1713,6 +1713,29 @@ zfs_vnop_access(struct vnop_access_args *ap)
 
 
 /*
+ * Remember a directory that a file with several names has, or had, a
+ * name in: the newest first, and the oldest falls out.
+ */
+static void
+zfs_link_dir_note(znode_t *zp, uint64_t dir)
+{
+	uint64_t prev = dir, t;
+	int i;
+
+	if (dir == 0)
+		return;
+	mutex_enter(&zp->z_lock);
+	for (i = 0; i < ZFS_LINK_DIRS; i++) {
+		t = zp->z_link_dirs[i];
+		zp->z_link_dirs[i] = prev;
+		prev = t;
+		if (t == dir || t == 0)
+			break;
+	}
+	mutex_exit(&zp->z_lock);
+}
+
+/*
  * hard link references?
  * Read the comment in zfs_getattr_znode_unlocked for the reason
  * for this hackery. Since getattr(VA_NAME) is extremely common
@@ -1739,9 +1762,12 @@ static void zfs_cache_name(struct vnode *vp, struct vnode *dvp, char *filename)
 		    (IFTOVT((mode_t)zp->z_mode) == VREG) && dvp) {
 			/* Seen in two directories: keep the other one */
 			if (zp->z_finder_parentid != 0 &&
-			    zp->z_finder_parentid != VTOZ(dvp)->z_id &&
-			    zp->z_link_name == NULL)
-				zp->z_link_parent = zp->z_finder_parentid;
+			    zp->z_finder_parentid != VTOZ(dvp)->z_id) {
+				zfs_link_dir_note(zp, zp->z_finder_parentid);
+				if (zp->z_link_name == NULL)
+					zp->z_link_parent =
+					    zp->z_finder_parentid;
+			}
 			zp->z_finder_parentid = VTOZ(dvp)->z_id;
 		}
 	}
@@ -2533,29 +2559,101 @@ zfs_forget_removed_name(struct vnode *vp, struct vnode *dvp, const char *name)
 }
 
 /*
+ * Make 'dir' the parent of zp if zp has a name there: 'name' if given,
+ * else one found by searching the directory.  dzp is the directory the
+ * parent attribute named, in which zp has just lost a name.
+ */
+static boolean_t
+zfs_fix_parent_to(znode_t *zp, znode_t *dzp, uint64_t dir, char *name)
+{
+	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
+	znode_t *ldzp, *xzp = NULL;
+	zfs_dirlock_t *dl;
+	dmu_tx_t *tx;
+	uint64_t parent;
+	char *found = NULL;
+	boolean_t fixed = B_FALSE;
+
+	/* The directory may be long gone, and its number another object's */
+	if (dir == 0 || dir == dzp->z_id ||
+	    zfs_zget(zfsvfs, dir, &ldzp) != 0)
+		return (B_FALSE);
+
+	if (!vnode_isdir(ZTOV(ldzp)) || ldzp->z_unlinked ||
+	    (ldzp->z_pflags & ZFS_XATTR))
+		goto out;
+
+	if (name == NULL) {
+		found = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+		if (zap_value_search(zfsvfs->z_os, dir, zp->z_id,
+		    ZFS_DIRENT_OBJ(-1ULL), found, MAXPATHLEN) != 0)
+			goto out;
+		name = found;
+	}
+
+	if (zfs_dirent_lock(&dl, ldzp, name, &xzp, ZEXISTS | ZSHARED,
+	    NULL, NULL) == 0) {
+		/*
+		 * The entry is locked, so it stays this file's until the
+		 * parent is stored.  A link made in the meantime has set a
+		 * parent of its own, which is the better one: store ours
+		 * only over the one that was found wanting.
+		 */
+		if (xzp == zp) {
+			tx = dmu_tx_create(zfsvfs->z_os);
+			dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
+			if (dmu_tx_assign(tx, DMU_TX_WAIT) == 0) {
+				mutex_enter(&zp->z_lock);
+				if (sa_lookup(zp->z_sa_hdl,
+				    SA_ZPL_PARENT(zfsvfs), &parent,
+				    sizeof (parent)) == 0 &&
+				    parent == dzp->z_id) {
+					(void) sa_update(zp->z_sa_hdl,
+					    SA_ZPL_PARENT(zfsvfs), &dir,
+					    sizeof (dir), tx);
+					fixed = B_TRUE;
+				}
+				mutex_exit(&zp->z_lock);
+				dmu_tx_commit(tx);
+			} else {
+				dmu_tx_abort(tx);
+			}
+		}
+		zfs_dirent_unlock(dl);
+		VN_RELE(ZTOV(xzp));
+	}
+out:
+	if (found != NULL)
+		kmem_free(found, MAXPATHLEN);
+	VN_RELE(ZTOV(ldzp));
+	return (fixed);
+}
+
+/*
  * A name of vp was removed from dvp, and dvp is the directory the file's
  * one parent attribute names.  If the file has no other name there the
  * attribute now leads nowhere, and nothing on disk says where the file is.
  * zfs_vnop_link() kept the name the file had before the last link was
  * made; if that entry is still the file, make its directory the parent.
- * A lookup of one name, so the cost does not grow with the directory.
+ * That is a lookup of one name.  Failing that, search the few other
+ * directories the file was seen in, which costs with their size.
  */
 static void
 zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 {
-	znode_t *zp, *dzp, *ldzp, *xzp = NULL;
+	znode_t *zp, *dzp;
 	zfsvfs_t *zfsvfs;
-	uint64_t parent = 0, lparent;
+	uint64_t parent = 0, lparent, dirs[ZFS_LINK_DIRS];
 	char *lname;
-	dmu_tx_t *tx;
-	zfs_dirlock_t *dl;
 	boolean_t fixed = B_FALSE;
+	int i;
 
 	if (vp == NULL || dvp == NULL)
 		return;
 	zp = VTOZ(vp);
 	dzp = VTOZ(dvp);
-	if (zp == NULL || dzp == NULL || zp->z_link_name == NULL)
+	if (zp == NULL || dzp == NULL || (zp->z_link_name == NULL &&
+	    zp->z_link_parent == 0 && zp->z_link_dirs[0] == 0))
 		return;
 	zfsvfs = zp->z_zfsvfs;
 
@@ -2572,53 +2670,24 @@ zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 	lparent = zp->z_link_parent;
 	lname = zp->z_link_name;
 	zp->z_link_name = NULL;
+	memcpy(dirs, zp->z_link_dirs, sizeof (dirs));
 	mutex_exit(&zp->z_lock);
 
-	if (lname != NULL && lparent != 0 && lparent != dzp->z_id &&
-	    zfs_zget(zfsvfs, lparent, &ldzp) == 0) {
-		if (vnode_isdir(ZTOV(ldzp)) && !ldzp->z_unlinked &&
-		    !(ldzp->z_pflags & ZFS_XATTR) &&
-		    zfs_dirent_lock(&dl, ldzp, lname, &xzp,
-		    ZEXISTS | ZSHARED, NULL, NULL) == 0) {
-			/*
-			 * The entry is locked, so it stays this file's
-			 * until the parent is stored.  A link made in the
-			 * meantime has set a parent of its own, which is
-			 * the better one: store ours only over the one that
-			 * was found wanting.
-			 */
-			if (xzp == zp) {
-				tx = dmu_tx_create(zfsvfs->z_os);
-				dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
-				if (dmu_tx_assign(tx, DMU_TX_WAIT) == 0) {
-					mutex_enter(&zp->z_lock);
-					if (sa_lookup(zp->z_sa_hdl,
-					    SA_ZPL_PARENT(zfsvfs), &parent,
-					    sizeof (parent)) == 0 &&
-					    parent == dzp->z_id) {
-						(void) sa_update(zp->z_sa_hdl,
-						    SA_ZPL_PARENT(zfsvfs),
-						    &lparent,
-						    sizeof (lparent), tx);
-						fixed = B_TRUE;
-					}
-					mutex_exit(&zp->z_lock);
-					dmu_tx_commit(tx);
-				} else {
-					dmu_tx_abort(tx);
-				}
-			}
-			zfs_dirent_unlock(dl);
-			VN_RELE(ZTOV(xzp));
-		}
-		VN_RELE(ZTOV(ldzp));
+	if (lname != NULL)
+		fixed = zfs_fix_parent_to(zp, dzp, lparent, lname);
+	if (!fixed)
+		fixed = zfs_fix_parent_to(zp, dzp, lparent, NULL);
+	for (i = 0; !fixed && i < ZFS_LINK_DIRS && dirs[i] != 0; i++) {
+		if (dirs[i] != lparent)
+			fixed = zfs_fix_parent_to(zp, dzp, dirs[i], NULL);
 	}
 
 	/*
-	 * Other names may remain in dvp; it is now the directory the
+	 * Other names may remain in dvp; it is now a directory the
 	 * parent does not name, should vget have to search for the file.
 	 */
 	if (fixed) {
+		zfs_link_dir_note(zp, dzp->z_id);
 		mutex_enter(&zp->z_lock);
 		if (zp->z_link_name == NULL)
 			zp->z_link_parent = dzp->z_id;
@@ -3609,7 +3678,7 @@ zfs_vnop_link(struct vnop_link_args *ap)
 	 */
 	znode_t *szp = VTOZ(ap->a_vp);
 	zfsvfs_t *zfsvfs = szp->z_zfsvfs;
-	uint64_t oparent = 0, fparent = 0;
+	uint64_t oparent = 0, fparent = 0, sparent = 0;
 	char *oname = NULL, *cname;
 	const char *vname = vnode_getname(ap->a_vp);
 
@@ -3633,18 +3702,26 @@ zfs_vnop_link(struct vnop_link_args *ap)
 	if (vname != NULL)
 		vnode_putname(vname);
 
-	if (fparent != 0) {
-		oparent = fparent;
-	} else if (zfs_enter_verify_zp(zfsvfs, szp, FTAG) == 0) {
+	if (zfs_enter_verify_zp(zfsvfs, szp, FTAG) == 0) {
 		if (sa_lookup(szp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
-		    &oparent, sizeof (oparent)) != 0)
-			oparent = 0;
+		    &sparent, sizeof (sparent)) != 0)
+			sparent = 0;
 		zfs_exit(zfsvfs, FTAG);
 	}
+	oparent = (fparent != 0) ? fparent : sparent;
 
 	error = zfs_link(VTOZ(ap->a_tdvp), VTOZ(ap->a_vp),
 		ap->a_cnp->cn_nameptr, cr, 0);
 	if (!error) {
+		/*
+		 * The directory the parent named until now, and the one
+		 * of the cached name, are where the file's other names
+		 * may be.
+		 */
+		if (sparent != VTOZ(ap->a_tdvp)->z_id)
+			zfs_link_dir_note(szp, sparent);
+		if (oparent != VTOZ(ap->a_tdvp)->z_id)
+			zfs_link_dir_note(szp, oparent);
 		if (oparent != 0 && oparent != VTOZ(ap->a_tdvp)->z_id) {
 			char *old;
 

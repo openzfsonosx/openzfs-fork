@@ -284,6 +284,7 @@ zfsctl_vnode_alloc(zfsvfs_t *zfsvfs, uint64_t id,
 	/* Not set by the cache constructor; the buffer may be a reused one */
 	zp->z_link_parent = 0;
 	zp->z_link_name = NULL;
+	memset(zp->z_link_dirs, 0, sizeof (zp->z_link_dirs));
 
 	strlcpy(zp->z_name_cache, name, sizeof (zp->z_name_cache));
 
