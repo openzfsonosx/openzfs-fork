@@ -3649,6 +3649,15 @@ zfs_vnop_link(struct vnop_link_args *ap)
 			char *old;
 
 			mutex_enter(&szp->z_lock);
+			/*
+			 * The cached name is one in the old directory,
+			 * and the parent now names the new one.  Until a
+			 * lookup says otherwise, the file is where its
+			 * cached name is.
+			 */
+			if (szp->z_finder_parentid == 0 && oname != NULL &&
+			    strcmp(szp->z_name_cache, oname) == 0)
+				szp->z_finder_parentid = oparent;
 			old = szp->z_link_name;
 			szp->z_link_parent = oparent;
 			szp->z_link_name = oname;

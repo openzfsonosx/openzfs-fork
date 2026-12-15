@@ -28,10 +28,10 @@
 # In one directory, for a file with two names: remove the first name, or
 # the second, or the first after a stat, or a name the first was renamed
 # to; with three names remove the first.  With the names in two
-# directories remove the older name, or rename another file over it, or
-# remove the newer, or the newer and then move the older to a third
-# directory.  Each time read the file through /.vol before anything
-# looks up a remaining name.  Read the last two
+# directories remove none, or the older name, or rename another file
+# over it, or remove the newer, or the newer and then move the older to
+# a third directory.  Each time read the file through /.vol before
+# anything looks up a remaining name.  Read the last two
 # again after the pool was exported and imported, and a third file, made
 # like the first of the two, only then.
 #
@@ -99,6 +99,10 @@ log_must ln $DIR/t5 $DIR/f5
 log_must mv $DIR/t5 $DIR/r5
 log_must rm $DIR/r5
 check_byid "first name renamed, then removed"
+
+new_file $DIR/a/t11
+log_must ln $DIR/a/t11 $DIR/b/f11
+check_byid "name made in another directory, none removed"
 
 new_file $DIR/a/t6
 log_must ln $DIR/a/t6 $DIR/b/f6
