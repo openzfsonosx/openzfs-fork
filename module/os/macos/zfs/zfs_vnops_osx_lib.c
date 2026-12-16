@@ -219,6 +219,27 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 	}
 
 	/*
+	 * No name of the file is cached, and the caller asks where the
+	 * file is: find a name and the directory that holds the name.
+	 * The parent attribute alone will not do, see
+	 * zfs_znode_find_name().
+	 */
+	if (IFTOVT((mode_t)zp->z_mode) == VREG && zp->z_name_cache[0] == 0 &&
+	    !zp->z_unlinked && !(zp->z_pflags & ZFS_XATTR) &&
+	    (VATTR_IS_ACTIVE(vap, va_name) ||
+	    VATTR_IS_ACTIVE(vap, va_parentid) ||
+	    VATTR_IS_ACTIVE(vap, va_linkid))) {
+		char *nm = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+		uint64_t dir;
+
+		if (zfs_znode_find_name(zfsvfs, zp, parent, &dir, nm) == 0) {
+			strlcpy(zp->z_name_cache, nm, MAXPATHLEN);
+			zp->z_finder_parentid = dir;
+		}
+		kmem_free(nm, MAXPATHLEN);
+	}
+
+	/*
 	 * On Mac OS X we always export the root directory id as 2
 	 */
 	vap->va_fileid = INO_ZFSTOXNU(zp->z_id, zfsvfs->z_root);
@@ -258,8 +279,13 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 	else
 		vap->va_parentid = INO_ZFSTOXNU(parent, zfsvfs->z_root);
 
-	// Hardlinks: Return cached parentid, make it 2 if root.
-	if (ishardlink && zp->z_finder_parentid)
+	/*
+	 * The directory of the cached name, when there is one: for a
+	 * file with several names the parent attribute may name the
+	 * directory of another name, and for any file the attribute may
+	 * be one that an unlink left behind.
+	 */
+	if (IFTOVT((mode_t)zp->z_mode) == VREG && zp->z_finder_parentid)
 		vap->va_parentid =
 		    INO_ZFSTOXNU(zp->z_finder_parentid, zfsvfs->z_root);
 
@@ -1981,11 +2007,14 @@ zfs_setattr_generate_id(znode_t *zp, uint64_t val, char *name)
 			filename = kmem_zalloc(MAXPATHLEN + 2, KM_SLEEP);
 			if (zap_value_search(zfsvfs->z_os, parent, zp->z_id,
 			    ZFS_DIRENT_OBJ(-1ULL), filename, MAXPATHLEN) == 0) {
-
+				/*
+				 * The name is not kept as the cached name:
+				 * z_name_cache and z_finder_parentid are
+				 * one fact, and a name found here belongs
+				 * to 'parent', which need not be the
+				 * directory of the cached name.
+				 */
 				nameptr = filename;
-				// Might as well keep this name too.
-				strlcpy(zp->z_name_cache, filename,
-				    MAXPATHLEN);
 			}
 		}
 
