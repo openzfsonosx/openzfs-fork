@@ -1762,9 +1762,10 @@ static void zfs_cache_name(struct vnode *vp, struct vnode *dvp, char *filename)
 	 * name, found here: a parent attribute that says otherwise was
 	 * left behind by an unlink (see zfs_znode_find_name()).
 	 */
-	if (multi)
+	if (multi) {
 		(void) zfs_hardlink_add(zfsvfs, dir, zp->z_id, filename, 0);
-	else
+		zfs_linkdirs_seen(zp, dir);
+	} else
 		zfs_repair_parent(zfsvfs, zp, dir, filename);
 }
 
@@ -2665,7 +2666,143 @@ out:
  * parent stays wrong until a lookup by name finds vp: see
  * zfs_cache_name() and zfs_znode_find_name().
  */
-static void
+/*
+ * No record of the table led to a name of zp.  Try the directories of
+ * the file's hint (see zfs_vnops_osx_xattr.c), from which the name just
+ * removed from dzp has been subtracted.
+ *
+ * An exact count for dzp says without a search whether zp has another
+ * name in dzp.  Every other directory of the hint is searched for an
+ * entry of zp, and the entry is locked and checked before the
+ * directory is stored as the parent.  Directories that have no entry
+ * for zp are taken out of the hint.
+ *
+ * The search of a directory costs time in proportion to the number of
+ * entries of the directory.  A directory with more than
+ * zfs_linkdirs_search_max entries is not searched here: the stored
+ * parent stays as it is, the hint stays, ZFS_FIXP_LATER is returned,
+ * and the first lookup of the file by id searches the directory (see
+ * zfs_znode_find_name()).
+ */
+static int
+zfs_fix_parent_hint(znode_t *zp, znode_t *dzp)
+{
+	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
+	linkdir_t *ld;
+	linkdir_op_t *ops;
+	char *name;
+	uint64_t c, entries;
+	boolean_t later = B_FALSE, believed = B_FALSE;
+	int n, i, nops = 0, r = ZFS_FIXP_NOT;
+
+	n = zfs_linkdirs_get(zp, &ld);
+	if (n == 0)
+		return (r);
+	name = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+	ops = kmem_alloc(n * sizeof (linkdir_op_t), KM_SLEEP);
+
+	for (i = 0; i < n && r == ZFS_FIXP_NOT; i++) {
+		c = ld[i].ld_count;
+		if (ld[i].ld_dir == dzp->z_id &&
+		    !(c & ZFS_LINKDIR_ATLEAST)) {
+			/*
+			 * The count says that another name is in dzp.
+			 * A count can be too high (a subtraction lost
+			 * in a crash, a name removed by another
+			 * port): a small directory is searched, which
+			 * ends at the first name of the file.
+			 */
+			if (c == 0)
+				continue;
+			if (zfs_dir_entries(zfsvfs, dzp->z_id,
+			    &entries) == 0 &&
+			    entries > zfs_linkdirs_search_max) {
+				/*
+				 * Too large to search.  While several
+				 * names remain the count is believed.
+				 * When one name is left the caller
+				 * removes the hint if told that the
+				 * parent is right: the other
+				 * directories of the hint are searched
+				 * first, and a name found in one of
+				 * them is stored as the parent.
+				 */
+				if (zp->z_links > 1)
+					r = ZFS_FIXP_OK;
+				else
+					believed = B_TRUE;
+			} else if (zfs_dir_name_of(zfsvfs, dzp->z_id,
+			    zp->z_id, name) == 0) {
+				r = ZFS_FIXP_OK;
+			} else {
+				ops[nops].lo_op = LD_DROP;
+				ops[nops++].lo_dir = dzp->z_id;
+			}
+			continue;
+		}
+		if (zfs_dir_entries(zfsvfs, ld[i].ld_dir, &entries) == 0 &&
+		    entries > zfs_linkdirs_search_max) {
+			later = B_TRUE;
+			continue;
+		}
+		if (zfs_dir_name_of(zfsvfs, ld[i].ld_dir, zp->z_id,
+		    name) == 0) {
+			r = zfs_fix_parent_to(zp, dzp, ld[i].ld_dir, name);
+		} else {
+			ops[nops].lo_op = LD_DROP;
+			ops[nops++].lo_dir = ld[i].ld_dir;
+		}
+	}
+	if (nops > 0)
+		(void) zfs_linkdirs_change(zp, ops, nops, B_TRUE);
+
+	kmem_free(ops, n * sizeof (linkdir_op_t));
+	kmem_free(name, MAXPATHLEN);
+	zfs_linkdirs_free(ld, n);
+	/*
+	 * Nothing was seen.  If a directory of the hint was too large
+	 * to search, the hint stays.  Otherwise a count for dzp that
+	 * was believed is all that is known, and dzp is the parent.
+	 */
+	if (r == ZFS_FIXP_NOT && later)
+		r = ZFS_FIXP_LATER;
+	else if (r == ZFS_FIXP_NOT && believed)
+		r = ZFS_FIXP_OK;
+	return (r);
+}
+
+/*
+ * Whether the directory that the stored parent of zp names holds a
+ * name of zp, as far as that can be told cheaply: by a record of the
+ * table that names the directory, or by a search of the directory if
+ * the directory has at most zfs_linkdirs_search_max entries.
+ */
+static boolean_t
+zfs_parent_holds_file(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t parent)
+{
+	hardlink_ref_t refs[ZFS_HARDLINK_REFS];
+	boolean_t found = B_FALSE;
+	uint64_t count;
+	int i, n;
+
+	n = zfs_hardlink_list(zfsvfs, zp->z_id, refs, ZFS_HARDLINK_REFS);
+	for (i = 0; i < n && !found; i++)
+		found = (refs[i].hr_parent == parent &&
+		    zfs_dir_has_name(zfsvfs, parent, refs[i].hr_name,
+		    zp->z_id));
+	zfs_hardlink_list_free(refs, n);
+	if (!found && zfs_dir_entries(zfsvfs, parent, &count) == 0 &&
+	    count <= zfs_linkdirs_search_max) {
+		char *name = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+
+		found = (zfs_dir_name_of(zfsvfs, parent, zp->z_id,
+		    name) == 0);
+		kmem_free(name, MAXPATHLEN);
+	}
+	return (found);
+}
+
+static int
 zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 {
 	hardlink_ref_t refs[ZFS_HARDLINK_REFS];
@@ -2675,22 +2812,42 @@ zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 	int i, n, gone, rounds = 0, r = ZFS_FIXP_NOT;
 
 	if (vp == NULL || dvp == NULL || !vnode_isreg(vp))
-		return;
+		return (ZFS_FIXP_OK);
 	zp = VTOZ(vp);
 	dzp = VTOZ(dvp);
 	if (zp == NULL || dzp == NULL || zfsctl_is_node(vp))
-		return;
+		return (ZFS_FIXP_OK);
 	zfsvfs = zp->z_zfsvfs;
 
 	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
-		return;
+		return (ZFS_FIXP_OK);
 
 	if (zp->z_unlinked || (zp->z_pflags & ZFS_XATTR) ||
 	    zfs_is_readonly(zfsvfs) ||
 	    sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
-	    &parent, sizeof (parent)) != 0 || parent != dzp->z_id) {
+	    &parent, sizeof (parent)) != 0) {
 		zfs_exit(zfsvfs, FTAG);
-		return;
+		return (ZFS_FIXP_OK);
+	}
+
+	/*
+	 * The name was not in the directory that the stored parent
+	 * names.  While several names remain, nothing here depends on
+	 * the stored parent.  When one name is left the caller removes
+	 * the hint, which is right only if the stored parent names the
+	 * directory of that name.  Another port, or an earlier unlink
+	 * that ended with ZFS_FIXP_LATER, can have left the stored
+	 * parent wrong: the hint is then the only pointer to the name
+	 * and must stay.
+	 */
+	if (parent != dzp->z_id) {
+		if (zp->z_links == 1 &&
+		    !zfs_parent_holds_file(zfsvfs, zp, parent))
+			r = ZFS_FIXP_LATER;
+		else
+			r = ZFS_FIXP_OK;
+		zfs_exit(zfsvfs, FTAG);
+		return (r);
 	}
 
 	/*
@@ -2712,7 +2869,11 @@ zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 	} while (r != ZFS_FIXP_OK && n == ZFS_HARDLINK_REFS && gone > 0 &&
 	    ++rounds < 1024);
 
+	if (r == ZFS_FIXP_NOT)
+		r = zfs_fix_parent_hint(zp, dzp);
+
 	zfs_exit(zfsvfs, FTAG);
+	return (r);
 }
 
 /*
@@ -2721,6 +2882,8 @@ zfs_remove_fix_parent(struct vnode *vp, struct vnode *dvp)
 static void
 zfs_lost_name(struct vnode *vp, struct vnode *dvp, char *name)
 {
+	boolean_t last, later;
+
 	if (vp == NULL || dvp == NULL || VTOZ(vp) == NULL ||
 	    VTOZ(dvp) == NULL || !vnode_isreg(vp) || zfsctl_is_node(vp))
 		return;
@@ -2728,7 +2891,20 @@ zfs_lost_name(struct vnode *vp, struct vnode *dvp, char *name)
 	(void) zfs_hardlink_remove(VTOZ(vp)->z_zfsvfs, VTOZ(dvp)->z_id,
 	    VTOZ(vp)->z_id, name);
 	zfs_forget_removed_name(vp, dvp, name);
-	zfs_remove_fix_parent(vp, dvp);
+
+	/*
+	 * zfs_remove() or zfs_rename() took the name out of the file's
+	 * hint in its transaction.  When one name is left the hint is
+	 * removed below, after its last use.
+	 *
+	 * z_links is read without z_lock here.  Each unlink reads it
+	 * after its own decrement, so of two unlinks at once the later
+	 * one sees the final count; a link at the same moment can hide
+	 * "one name left" from both, and the hint then stays, which
+	 * costs space and not correctness.
+	 */
+	last = (VTOZ(vp)->z_links == 1);
+	later = (zfs_remove_fix_parent(vp, dvp) == ZFS_FIXP_LATER);
 
 	/*
 	 * One name is left: the file is an ordinary file again, known
@@ -2736,7 +2912,14 @@ zfs_lost_name(struct vnode *vp, struct vnode *dvp, char *name)
 	 * stays, so that the link id the name had still leads to the
 	 * file, also as on APFS.
 	 */
-	if (VTOZ(vp)->z_links == 1 && !VTOZ(vp)->z_unlinked) {
+	if (last && !VTOZ(vp)->z_unlinked) {
+		/* The hint is still needed if the parent was not put right */
+		if (!later) {
+			linkdir_op_t op = { LD_CLEAR, 0 };
+
+			(void) zfs_linkdirs_change(VTOZ(vp), &op, 1,
+			    B_TRUE);
+		}
 		mutex_enter(&VTOZ(vp)->z_lock);
 		VTOZ(vp)->z_finder_hardlink = FALSE;
 		mutex_exit(&VTOZ(vp)->z_lock);
@@ -2795,6 +2978,8 @@ static int zfs_rename_hardlink(struct vnode *vp, struct vnode *tvp,
 	} else {
 		parent_tid = VTOZ(tdvp)->z_id;
 	}
+
+	/* zfs_rename() changed the file's hint in its transaction */
 
 	if (zfs_hardlink_rename(zfsvfs, zp->z_id, parent_fid, from,
 	    parent_tid, to))
@@ -3646,6 +3831,7 @@ zfs_vnop_link(struct vnop_link_args *ap)
 		if (oname[0] != 0 && odir != 0)
 			(void) zfs_hardlink_add(szp->z_zfsvfs, odir,
 			    szp->z_id, oname, 0);
+		/* zfs_link() recorded the same in the file's hint */
 	}
 	kmem_free(oname, MAXPATHLEN);
 	if (!error) {

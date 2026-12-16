@@ -807,6 +807,583 @@ out:
 	return (error);
 }
 
+/*
+ * The directories of a hard-linked file: a per-file hint.
+ *
+ * ZFS stores one parent directory per file.  For a regular file that
+ * has, or had, more than one name, this port also keeps a list of the
+ * directories that hold a name of the file, in the SA xattr
+ * ZFS_LINKDIRS_XATTR.  The value is an array of linkdir_t: the object
+ * number of a directory, and the number of names the file has in that
+ * directory, both little-endian.  The bit ZFS_LINKDIR_ATLEAST in the
+ * count says that the entry was made by a lookup and not by a link, so
+ * the count is a lower bound.  A file with one name has no hint.
+ *
+ * The hint is advisory.  Other OpenZFS ports and older builds of this
+ * port do not maintain the hint: files linked, unlinked and renamed
+ * there come back with a hint that is out of date.  FreeBSD shows the
+ * xattr in the user namespace and Linux as
+ * user.com.apple.system.zfs.linkdirs; the owner of the file can read
+ * and replace the value on both.  A value set on Linux is stored under
+ * the Linux form of the name, which this port does not read as a hint.
+ * A crash can leave the hint older or newer than the directories,
+ * because the hint is written in a transaction of its own.  Every user
+ * of the hint therefore treats each directory number as a candidate
+ * only, and checks the directory before use: see
+ * zfs_dir_name_of() and zfs_fix_parent_to().  A value whose size is not
+ * a whole number of entries, or which has more than
+ * ZFS_LINKDIRS_HARDMAX entries, is ignored.
+ *
+ * The name begins with "com.apple.system.", which xnu refuses to
+ * userland and which zpl_xattr_filldir() leaves out of listings.
+ *
+ * The hint is kept only where xattrs are stored in the SA (xattr=sa).
+ * Changing the hint does not change the file's ctime and is not
+ * logged in the ZIL.
+ *
+ * Files linked without the hint.  Link, unlink and rename of this port
+ * keep the hint, and a file needs nothing else unless one of these
+ * holds:
+ * - names of the file were made, removed or renamed by another OpenZFS
+ *   port or by a build of this port without the hint;
+ * - names were changed while the hint was not kept (xattr=dir or off,
+ *   or zfs_linkdirs_max 0);
+ * - the file has names in more directories than zfs_linkdirs_max;
+ * - a change of the hint was not stored: a crash between the
+ *   transaction of the link and the transaction of the hint, or a
+ *   value that did not fit (see Costs below).
+ * Such a file is found by id while the stored parent or a record of
+ * the in-memory table leads to a name.  When neither does, a lookup by
+ * id fails with ENOENT until one lookup by name of the file; with the
+ * default of zfs_linkdirs_lazy that lookup by name records its
+ * directory in the hint.
+ *
+ * To prepare a whole file system of such files once, so that later
+ * mounts find the files by id:
+ *
+ *	sysctl kstat.zfs.darwin.tunable.zfs.linkdirs_lazy=2
+ *	find -x <mountpoint> -links +1 > /dev/null
+ *	sysctl kstat.zfs.darwin.tunable.zfs.linkdirs_lazy=1
+ *
+ * With 2 every lookup by name of a multiply-linked file records its
+ * directory, which writes to each such file once (about 68 bytes a
+ * file).  Without the first line the find fills the in-memory table
+ * only, which is empty again at the next mount.  The preparation is
+ * needed again for files that another port or an older build links or
+ * unlinks afterwards.
+ *
+ * Limits.  The hint counts directories, not names.  A file may have
+ * any number of names; the hint has one entry of 16 bytes for each
+ * different directory that holds at least one of the names, up to
+ * zfs_linkdirs_max directories (512, 8 KiB).  The tunable cannot
+ * exceed ZFS_LINKDIRS_HARDMAX (2,048 directories, 32 KiB), and a
+ * stored value with more entries is not believed.
+ *
+ * A file with names in more directories than the limit:
+ * - A directory that gets a name of the file while the hint is full is
+ *   not recorded.  An entry becomes free when the last name in the
+ *   entry's directory is removed, and a later lookup by name of the
+ *   file in an unrecorded directory then records that directory.
+ * - The file is found by id as long as the stored parent, a record of
+ *   the in-memory table, or a recorded directory leads to a name.  The
+ *   file is not found by id when the names that remain are all in
+ *   unrecorded directories, the stored parent names none of those
+ *   directories, and the table has no record; a lookup by name of any
+ *   remaining name ends that state.
+ *
+ * Costs that grow with the number of recorded directories:
+ * - Every change rewrites the whole value, and with the value all SA
+ *   xattrs of the file.  The value shares the SA xattr space of the
+ *   file (64 KiB) with the file's own xattrs.  A change that does not
+ *   fit is not stored, and the hint on disk is then out of date.
+ * - An unlink that takes the name out of the directory of the stored
+ *   parent, when neither the table nor an exact count gives another
+ *   name, searches recorded directories for an entry of the file until
+ *   one is found.  A directory that does hold a name ends the search;
+ *   a directory that holds none costs a search of all of its entries
+ *   and is then taken out of the hint.  zfs_linkdirs_search_max (2,048)
+ *   is a number of entries of one directory, counting every entry of
+ *   the directory whatever the entry names; the limit is not a number
+ *   of directories, of hard-linked files or of names of one file.
+ *   The unlink passes over larger directories.  The most
+ *   one unlink can examine is zfs_linkdirs_max directories of
+ *   zfs_linkdirs_search_max entries each.
+ * - A lookup by id of a file whose stored parent is wrong searches the
+ *   recorded directories in the same way, without the limit on the
+ *   size of a directory.  A directory found to hold no name is taken
+ *   out of the hint, so the search is not repeated.
+ *
+ * The value has no version field.  A value whose size is not a whole
+ * number of entries, or is more than ZFS_LINKDIRS_HARDMAX entries, is
+ * not believed.  A different format must use a different name.
+ *
+ * A link, an unlink and a rename change the hint in their own
+ * transaction (see zfs_linkdirs_tx_prepare(), zfs_link(), zfs_remove()
+ * and zfs_rename()), so the change of the names and the change of the
+ * hint reach the disk together, and an operation replayed from the
+ * intent log changes the hint in the same way.  What lookups add, what
+ * a search finds untrue, and the removal of the hint when one name is
+ * left are transactions of their own and are not logged; the
+ * correction of the stored parent is one too.
+ */
+#define	ZFS_LINKDIRS_XATTR	"com.apple.system.zfs.linkdirs"
+/* Directories in one hint: ceiling of zfs_linkdirs_max */
+#define	ZFS_LINKDIRS_HARDMAX	2048
+
+/*
+ * Different directories a file's hint records at most; 0 switches the
+ * hint off.  Not a limit on the number of names of a file.
+ */
+uint_t zfs_linkdirs_max = 512;
+/*
+ * When a lookup by name adds the directory of a name that the hint
+ * does not know: 0 never; 1 only for a file that a lookup by id did
+ * not find since the file was loaded (z_linkdirs_wanted); 2 at every
+ * such lookup.  With 2, reading files that were linked without the
+ * hint writes to each of them once.
+ */
+uint_t zfs_linkdirs_lazy = 1;
+/*
+ * All entries of one directory, of any kind (the directory's entry
+ * count); not a number of directories, of hard-linked files or of
+ * names of one file.  An unlink searches a directory of the hint for
+ * a name of the file only if the directory has at most this many
+ * entries, because the search reads every entry.  A larger directory
+ * is left for the first lookup of the file by id to search.
+ */
+uint_t zfs_linkdirs_search_max = 2048;
+
+static boolean_t
+zfs_linkdirs_usable(znode_t *zp)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+
+	return (zp->z_is_sa && zp->z_sa_hdl != NULL && zfsvfs->z_use_sa &&
+	    zfsvfs->z_xattr_sa && !(zp->z_pflags & ZFS_XATTR));
+}
+
+/*
+ * Read the hint; z_xattr_lock is held.  Returns the number of entries,
+ * or -1 when the file's xattrs cannot be read.  *ldp gets an array
+ * with room for the entries and 'extra' more, or NULL when both are 0.
+ */
+static int
+zfs_linkdirs_load(znode_t *zp, linkdir_t **ldp, int extra)
+{
+	uchar_t *val = NULL;
+	uint_t size = 0;
+	linkdir_t *ld;
+	int error = 0, n = 0, i;
+
+	*ldp = NULL;
+	mutex_enter(&zp->z_lock);
+	if (zp->z_xattr_cached == NULL)
+		error = zfs_sa_get_xattr(zp);
+	mutex_exit(&zp->z_lock);
+	if (error != 0)
+		return (-1);
+
+	if (nvlist_lookup_byte_array(zp->z_xattr_cached, ZFS_LINKDIRS_XATTR,
+	    &val, &size) == 0 && size != 0 &&
+	    size % sizeof (linkdir_t) == 0 &&
+	    size / sizeof (linkdir_t) <= ZFS_LINKDIRS_HARDMAX)
+		n = size / sizeof (linkdir_t);
+
+	if (n + extra == 0)
+		return (0);
+	ld = kmem_alloc((n + extra) * sizeof (linkdir_t), KM_SLEEP);
+	for (i = 0; i < n; i++) {
+		memcpy(&ld[i], val + i * sizeof (linkdir_t),
+		    sizeof (linkdir_t));
+		ld[i].ld_dir = LE_64(ld[i].ld_dir);
+		ld[i].ld_count = LE_64(ld[i].ld_count);
+	}
+	*ldp = ld;
+	return (n);
+}
+
+/*
+ * A copy of the file's hint.  Returns the number of entries; give the
+ * array back with zfs_linkdirs_free().  The caller must not hold
+ * z_lock.
+ */
+int
+zfs_linkdirs_get(znode_t *zp, linkdir_t **ldp)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	int n;
+
+	*ldp = NULL;
+	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
+		return (0);
+	if (!zfs_linkdirs_usable(zp)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (0);
+	}
+	rw_enter(&zp->z_xattr_lock, RW_READER);
+	n = zfs_linkdirs_load(zp, ldp, 0);
+	rw_exit(&zp->z_xattr_lock);
+	zfs_exit(zfsvfs, FTAG);
+	return (MAX(n, 0));
+}
+
+void
+zfs_linkdirs_free(linkdir_t *ld, int n)
+{
+	if (ld != NULL)
+		kmem_free(ld, n * sizeof (linkdir_t));
+}
+
+/*
+ * Store the file's xattrs as z_xattr_cached has them; z_xattr_lock is
+ * held as writer.  As zfs_sa_set_xattr(), without the change of ctime
+ * and without a ZIL record, and without waiting if 'wait' is not set.
+ */
+static int
+zfs_linkdirs_store(znode_t *zp, boolean_t wait)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	dmu_tx_t *tx;
+	char *obj;
+	size_t size;
+	int error;
+
+	error = nvlist_size(zp->z_xattr_cached, &size, NV_ENCODE_XDR);
+	if (error == 0 && size > SA_ATTR_MAX_LEN)
+		error = SET_ERROR(EFBIG);
+	if (error != 0)
+		return (error);
+
+	obj = vmem_alloc(size, KM_SLEEP);
+	error = nvlist_pack(zp->z_xattr_cached, &obj, &size, NV_ENCODE_XDR,
+	    KM_SLEEP);
+	if (error == 0) {
+		tx = dmu_tx_create(zfsvfs->z_os);
+		dmu_tx_hold_sa_create(tx, size);
+		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_TRUE);
+		error = dmu_tx_assign(tx,
+		    wait ? DMU_TX_WAIT : DMU_TX_NOWAIT);
+		if (error != 0) {
+			dmu_tx_abort(tx);
+		} else {
+			error = sa_update(zp->z_sa_hdl,
+			    SA_ZPL_DXATTR(zfsvfs), obj, size, tx);
+			dmu_tx_commit(tx);
+		}
+	}
+	vmem_free(obj, size);
+	return (error);
+}
+
+/*
+ * Apply 'nops' changes to the file's hint in z_xattr_cached;
+ * z_xattr_lock is held as writer.  *changedp says whether the hint is
+ * now different from the stored one.  After an error, and when a
+ * changed hint is then not stored, the caller drops z_xattr_cached
+ * (zfs_linkdirs_uncache()).
+ */
+static int
+zfs_linkdirs_apply(znode_t *zp, const linkdir_op_t *ops, int nops,
+    boolean_t *changedp)
+{
+	linkdir_t *ld = NULL;
+	boolean_t changed = B_FALSE;
+	int n, n0, max, i, j, error = 0;
+	uint64_t dir;
+
+	*changedp = B_FALSE;
+	max = MIN(zfs_linkdirs_max, ZFS_LINKDIRS_HARDMAX);
+	n0 = n = zfs_linkdirs_load(zp, &ld, nops);
+	if (n < 0)
+		return (SET_ERROR(EIO));
+
+	for (i = 0; i < nops; i++) {
+		dir = ops[i].lo_dir;
+		if (ops[i].lo_op == LD_CLEAR) {
+			/*
+			 * The caller saw one name left, without this
+			 * lock.  zfs_link() holds this lock from before
+			 * the new name is counted until the hint with
+			 * the directories of the new name is stored: a
+			 * link made since the caller looked has put
+			 * directories into the hint that must stay.
+			 */
+			if (zp->z_links != 1)
+				continue;
+			changed = changed || (n != 0);
+			n = 0;
+			continue;
+		}
+		if (dir == 0)
+			continue;
+		for (j = 0; j < n; j++) {
+			if (ld[j].ld_dir == dir)
+				break;
+		}
+		switch (ops[i].lo_op) {
+		case LD_ADD:
+			if (j < n) {
+				ld[j].ld_count++;
+				changed = B_TRUE;
+			} else if (n < max) {
+				ld[n].ld_dir = dir;
+				ld[n].ld_count = 1;
+				n++;
+				changed = B_TRUE;
+			}
+			break;
+		case LD_SEEN:
+		case LD_SEEN1:
+			if (j == n && n < max) {
+				ld[n].ld_dir = dir;
+				ld[n].ld_count = 1 |
+				    (ops[i].lo_op == LD_SEEN ?
+				    ZFS_LINKDIR_ATLEAST : 0);
+				n++;
+				changed = B_TRUE;
+			}
+			break;
+		case LD_SUB:
+			if (j == n)
+				break;
+			if (ld[j].ld_count & ZFS_LINKDIR_ATLEAST) {
+				/*
+				 * A lower bound of one name, less one
+				 * name, says nothing: the entry stays
+				 * until a search finds it untrue.
+				 */
+				if ((ld[j].ld_count &
+				    ~ZFS_LINKDIR_ATLEAST) > 1) {
+					ld[j].ld_count--;
+					changed = B_TRUE;
+				}
+			} else if (ld[j].ld_count > 1) {
+				ld[j].ld_count--;
+				changed = B_TRUE;
+			} else {
+				ld[j] = ld[--n];
+				changed = B_TRUE;
+			}
+			break;
+		case LD_DROP:
+			if (j < n) {
+				ld[j] = ld[--n];
+				changed = B_TRUE;
+			}
+			break;
+		default:
+			break;
+		}
+	}
+
+	if (changed) {
+		if (n == 0) {
+			(void) nvlist_remove_all(zp->z_xattr_cached,
+			    ZFS_LINKDIRS_XATTR);
+		} else {
+			for (i = 0; i < n; i++) {
+				ld[i].ld_dir = LE_64(ld[i].ld_dir);
+				ld[i].ld_count = LE_64(ld[i].ld_count);
+			}
+			/* A stored list may allow two pairs of one name */
+			(void) nvlist_remove_all(zp->z_xattr_cached,
+			    ZFS_LINKDIRS_XATTR);
+			error = nvlist_add_byte_array(zp->z_xattr_cached,
+			    ZFS_LINKDIRS_XATTR, (uchar_t *)ld,
+			    n * sizeof (linkdir_t));
+		}
+	}
+	if (ld != NULL)
+		kmem_free(ld, (n0 + nops) * sizeof (linkdir_t));
+	*changedp = changed;
+	return (error);
+}
+
+/* z_xattr_cached is not what is stored: read it again when next wanted */
+static void
+zfs_linkdirs_uncache(znode_t *zp)
+{
+	if (zp->z_xattr_cached != NULL) {
+		nvlist_free(zp->z_xattr_cached);
+		zp->z_xattr_cached = NULL;
+	}
+}
+
+/*
+ * Apply 'nops' changes to the file's hint and store the hint, in a
+ * transaction of its own, if any of the changes altered the hint.
+ * Nothing is done on a read-only file system, in a snapshot, or for a
+ * file without SA xattrs.
+ */
+int
+zfs_linkdirs_change(znode_t *zp, const linkdir_op_t *ops, int nops,
+    boolean_t wait)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	boolean_t changed;
+	int error;
+
+	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
+		return (SET_ERROR(EIO));
+	if (!zfs_linkdirs_usable(zp) || zfs_is_readonly(zfsvfs) ||
+	    zfsvfs->z_issnap || zp->z_unlinked) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(ENOTSUP));
+	}
+
+	rw_enter(&zp->z_xattr_lock, RW_WRITER);
+	error = zfs_linkdirs_apply(zp, ops, nops, &changed);
+	if (error == 0 && changed)
+		error = zfs_linkdirs_store(zp, wait);
+	if (error != 0)
+		zfs_linkdirs_uncache(zp);
+	rw_exit(&zp->z_xattr_lock);
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
+
+/*
+ * The same change made in a transaction of the caller, for zfs_link(),
+ * zfs_remove() and zfs_rename():
+ *
+ *	zfs_linkdirs_tx_prepare(zp, ops, nops, &lt);
+ *	tx = dmu_tx_create(...);
+ *	dmu_tx_hold_sa(tx, zp->z_sa_hdl, ... || lt.lt_obj != NULL);
+ *	zfs_linkdirs_tx_hold(&lt, tx);
+ *	if (dmu_tx_assign(tx, ...) != 0) {
+ *		zfs_linkdirs_tx_done(zp, &lt, NULL);
+ *		...
+ *	}
+ *	...
+ *	zfs_linkdirs_tx_done(zp, &lt, done ? tx : NULL);
+ *	dmu_tx_commit(tx);
+ *
+ * The caller is inside zfs_enter() with zp verified.  prepare takes
+ * z_xattr_lock as writer when there is something to store, and done
+ * releases the lock; done with a NULL tx abandons the change.  When
+ * nothing is to be stored (no SA xattrs, read-only, hint off or full,
+ * the value would not fit) lt_obj is NULL and hold and done do nothing.
+ */
+void
+zfs_linkdirs_tx_prepare(znode_t *zp, const linkdir_op_t *ops, int nops,
+    linkdirs_tx_t *lt)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	boolean_t changed;
+	size_t size;
+	char *obj;
+
+	lt->lt_obj = NULL;
+	lt->lt_size = 0;
+	if (!zfs_linkdirs_usable(zp) || zfs_is_readonly(zfsvfs) ||
+	    zfsvfs->z_issnap || zp->z_unlinked)
+		return;
+
+	rw_enter(&zp->z_xattr_lock, RW_WRITER);
+	if (zfs_linkdirs_apply(zp, ops, nops, &changed) != 0) {
+		zfs_linkdirs_uncache(zp);
+		rw_exit(&zp->z_xattr_lock);
+		return;
+	}
+	if (!changed) {
+		rw_exit(&zp->z_xattr_lock);
+		return;
+	}
+	if (nvlist_size(zp->z_xattr_cached, &size, NV_ENCODE_XDR) != 0 ||
+	    size > SA_ATTR_MAX_LEN) {
+		zfs_linkdirs_uncache(zp);
+		rw_exit(&zp->z_xattr_lock);
+		return;
+	}
+	obj = vmem_alloc(size, KM_SLEEP);
+	lt->lt_size = size;
+	if (nvlist_pack(zp->z_xattr_cached, &obj, &size, NV_ENCODE_XDR,
+	    KM_SLEEP) != 0) {
+		vmem_free(obj, lt->lt_size);
+		lt->lt_size = 0;
+		zfs_linkdirs_uncache(zp);
+		rw_exit(&zp->z_xattr_lock);
+		return;
+	}
+	lt->lt_obj = obj;
+}
+
+void
+zfs_linkdirs_tx_hold(linkdirs_tx_t *lt, dmu_tx_t *tx)
+{
+	if (lt->lt_obj != NULL)
+		dmu_tx_hold_sa_create(tx, lt->lt_size);
+}
+
+void
+zfs_linkdirs_tx_done(znode_t *zp, linkdirs_tx_t *lt, dmu_tx_t *tx)
+{
+	if (lt->lt_obj == NULL)
+		return;
+	if (tx == NULL || sa_update(zp->z_sa_hdl,
+	    SA_ZPL_DXATTR(ZTOZSB(zp)), lt->lt_obj, lt->lt_size, tx) != 0)
+		zfs_linkdirs_uncache(zp);
+	rw_exit(&zp->z_xattr_lock);
+	vmem_free(lt->lt_obj, lt->lt_size);
+	lt->lt_obj = NULL;
+	lt->lt_size = 0;
+}
+
+/*
+ * A lookup found a name of a multiply-linked file in 'dir'.  If the
+ * hint does not have 'dir', and the exact counts in the hint do not
+ * account for every name of the file, add 'dir' with a lower bound of
+ * one name.  The directory that the stored parent names is added like
+ * any other, because the next link or rename stores another parent.
+ * The transaction does not wait; a later lookup tries again.
+ * zfs_linkdirs_lazy says for which files this is done.
+ */
+void
+zfs_linkdirs_seen(znode_t *zp, uint64_t dir)
+{
+	zfsvfs_t *zfsvfs = ZTOZSB(zp);
+	linkdir_t *ld;
+	linkdir_op_t op;
+	uint64_t sum = 0;
+	boolean_t known = B_FALSE;
+	int n, i;
+
+	if (zfs_linkdirs_lazy == 0 || dir == 0 || zfs_is_readonly(zfsvfs) ||
+	    zfsvfs->z_issnap)
+		return;
+	if (zfs_linkdirs_lazy == 1 && !zp->z_linkdirs_wanted)
+		return;
+	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
+		return;
+	if (zp->z_unlinked || !zfs_linkdirs_usable(zp)) {
+		zfs_exit(zfsvfs, FTAG);
+		return;
+	}
+
+	n = zfs_linkdirs_get(zp, &ld);
+	for (i = 0; i < n; i++) {
+		if (ld[i].ld_dir == dir)
+			known = B_TRUE;
+		if (!(ld[i].ld_count & ZFS_LINKDIR_ATLEAST))
+			sum += ld[i].ld_count;
+	}
+	zfs_linkdirs_free(ld, n);
+
+	if (!known && sum < zp->z_links) {
+		op.lo_op = LD_SEEN;
+		op.lo_dir = dir;
+		(void) zfs_linkdirs_change(zp, &op, 1, B_FALSE);
+	}
+	zfs_exit(zfsvfs, FTAG);
+}
+
+ZFS_MODULE_PARAM(zfs, zfs_, linkdirs_max, UINT, ZMOD_RW,
+	"Most different directories recorded in a file's hard link hint");
+ZFS_MODULE_PARAM(zfs, zfs_, linkdirs_search_max, UINT, ZMOD_RW,
+	"Most entries of a directory that an unlink searches for a name");
+ZFS_MODULE_PARAM(zfs, zfs_, linkdirs_lazy, UINT, ZMOD_RW,
+	"A lookup adds its directory to a hard-linked file's hint: "
+	"0 never, 1 after a lookup by id failed, 2 always");
 
 ZFS_MODULE_PARAM(zfs, zfs_, xattr_compat, UINT, ZMOD_RW,
 	"Use legacy ZFS xattr naming for writing new user namespace xattrs");

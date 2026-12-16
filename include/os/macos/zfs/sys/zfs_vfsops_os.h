@@ -180,8 +180,6 @@ extern boolean_t zfs_hardlink_remove(struct zfsvfs *zfsvfs, uint64_t parent,
     uint64_t fileid, const char *name);
 extern boolean_t zfs_hardlink_rename(struct zfsvfs *zfsvfs, uint64_t fileid,
     uint64_t fparent, const char *from, uint64_t tparent, const char *to);
-extern boolean_t zfs_dir_has_name(struct zfsvfs *zfsvfs, uint64_t dir,
-    const char *name, uint64_t id);
 extern int zfs_hardlink_bylinkid(struct zfsvfs *zfsvfs, uint32_t linkid,
     uint64_t *parent, uint64_t *fileid, char *name);
 
@@ -201,6 +199,52 @@ extern int zfs_znode_find_name(struct zfsvfs *zfsvfs, struct znode *zp,
     uint64_t parent, uint64_t *dirp, char *name);
 extern void zfs_repair_parent(struct zfsvfs *zfsvfs, struct znode *zp,
     uint64_t dir, char *name);
+
+/*
+ * The per-file hint of the directories that hold a name of a
+ * hard-linked file; see zfs_vnops_osx_xattr.c.
+ */
+typedef struct linkdir {
+	uint64_t ld_dir;	/* object number of a directory */
+	uint64_t ld_count;	/* names of the file in the directory */
+} linkdir_t;
+/* ld_count is a lower bound: the entry was made by a lookup */
+#define	ZFS_LINKDIR_ATLEAST	(1ULL << 63)
+
+typedef struct linkdir_op {
+	int lo_op;
+	uint64_t lo_dir;
+} linkdir_op_t;
+#define	LD_ADD		1	/* a name was made in the directory */
+#define	LD_SUB		2	/* a name was removed from the directory */
+#define	LD_SEEN		3	/* a name was found in the directory */
+#define	LD_SEEN1	4	/* the file's one name is in the directory */
+#define	LD_DROP		5	/* the directory has no name of the file */
+#define	LD_CLEAR	6	/* remove the hint */
+
+extern int zfs_linkdirs_get(struct znode *zp, linkdir_t **ldp);
+extern void zfs_linkdirs_free(linkdir_t *ld, int n);
+extern int zfs_linkdirs_change(struct znode *zp, const linkdir_op_t *ops,
+    int nops, boolean_t wait);
+extern void zfs_linkdirs_seen(struct znode *zp, uint64_t dir);
+
+/* A change of the hint made in a transaction of the caller */
+typedef struct linkdirs_tx {
+	char *lt_obj;		/* packed xattrs, NULL: nothing to store */
+	size_t lt_size;
+} linkdirs_tx_t;
+extern void zfs_linkdirs_tx_prepare(struct znode *zp,
+    const linkdir_op_t *ops, int nops, linkdirs_tx_t *lt);
+extern void zfs_linkdirs_tx_hold(linkdirs_tx_t *lt, dmu_tx_t *tx);
+extern void zfs_linkdirs_tx_done(struct znode *zp, linkdirs_tx_t *lt,
+    dmu_tx_t *tx);
+extern int zfs_dir_name_of(struct zfsvfs *zfsvfs, uint64_t dir, uint64_t id,
+    char *name);
+extern int zfs_dir_entries(struct zfsvfs *zfsvfs, uint64_t dir,
+    uint64_t *count);
+extern boolean_t zfs_dir_has_name(struct zfsvfs *zfsvfs, uint64_t dir,
+    const char *name, uint64_t id);
+extern uint_t zfs_linkdirs_search_max;
 
 int zfs_vfs_uuid_unparse(uuid_t uuid, char *dst);
 int zfs_vfs_uuid_gen(const char *osname, uuid_t uuid);

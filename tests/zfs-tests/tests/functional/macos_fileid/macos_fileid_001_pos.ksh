@@ -38,7 +38,12 @@
 # of the two, only then.  Last, for a file with one name and a file with
 # two names that were made before the export and not touched since, make
 # a name in another directory as the first thing done to the file after
-# the import, read the file, remove the new name and read again.
+# the import, read the file, remove the new name and read again.  And
+# for files with names in two and in three directories, all made before
+# the export: after the import remove the name in the directory of the
+# newest name, then the next, without looking another name up, and read
+# the file each time.  Only what is stored with the file can lead to
+# the remaining name then.
 #
 
 verify_runnable "global"
@@ -162,10 +167,24 @@ new_file $DIR/c/t15
 log_must ln $DIR/c/t15 $DIR/a/f15
 ino15=$ino
 
+new_file $DIR/a/t16
+log_must ln $DIR/a/t16 $DIR/b/f16
+ino16=$ino
+
+new_file $DIR/a/t17
+log_must ln $DIR/a/t17 $DIR/b/f17
+log_must ln $DIR/a/t17 $DIR/c/g17
+ino17=$ino
+
 ino=$ino9
 
 log_must zpool export $TESTPOOL
-log_must zpool import $TESTPOOL
+# A pool on files (zfs-tests.sh -f) is found only when its directory is named
+if [[ -f ${DISKS%% *} ]]; then
+	log_must zpool import -d $(dirname ${DISKS%% *}) $TESTPOOL
+else
+	log_must zpool import $TESTPOOL
+fi
 dev=$(/usr/bin/stat -f %d $DIR)
 check_byid "file in the older directory, not read by id before the export"
 ino=$ino8
@@ -184,5 +203,15 @@ ino=$ino15
 check_byid "two names, first thing after import a third in another directory"
 log_must rm $DIR/b/g15
 check_byid "two names, the new name removed again"
+
+log_must rm $DIR/b/f16
+ino=$ino16
+check_byid "two directories, after import the newer name removed"
+
+log_must rm $DIR/c/g17
+ino=$ino17
+check_byid "three directories, after import the newest name removed"
+log_must rm $DIR/b/f17
+check_byid "three directories, then the middle name removed"
 
 log_pass "a file is found by id after one of its names is removed"

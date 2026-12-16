@@ -158,6 +158,7 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 	uint64_t addtime[2] = { 0 };
 #endif
 	int ishardlink = 0;
+	boolean_t lost = B_FALSE;
 
 	// printf("getattr_osx\n");
 
@@ -232,11 +233,24 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 		char *nm = kmem_alloc(MAXPATHLEN, KM_SLEEP);
 		uint64_t dir;
 
-		if (zfs_znode_find_name(zfsvfs, zp, parent, &dir, nm) == 0) {
+		boolean_t found;
+
+		/* The search reads the file's xattrs: not under z_lock */
+		mutex_exit(&zp->z_lock);
+		found = (zfs_znode_find_name(zfsvfs, zp, parent, &dir,
+		    nm) == 0);
+		mutex_enter(&zp->z_lock);
+		/* Not a name that an unlink removed during the search */
+		if (found && zp->z_name_cache[0] == 0 &&
+		    zfs_dir_has_name(zfsvfs, dir, nm, zp->z_id)) {
 			strlcpy(zp->z_name_cache, nm, MAXPATHLEN);
 			zp->z_finder_parentid = dir;
 		}
 		kmem_free(nm, MAXPATHLEN);
+		lost = !found;
+		/* See zfs_linkdirs_lazy */
+		if (lost)
+			zp->z_linkdirs_wanted = B_TRUE;
 	}
 
 	/*
@@ -355,9 +369,13 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 				    MAXPATHLEN);
 				VATTR_SET_SUPPORTED(vap, va_name);
 
-			} else {
+			} else if (!lost) {
 
-				// Go find the name.
+				/*
+				 * Go find the name.  (Not when the search
+				 * above has just failed: that search began
+				 * with this directory.)
+				 */
 				if (zap_value_search(zfsvfs->z_os, parent,
 				    zp->z_id, ZFS_DIRENT_OBJ(-1ULL),
 				    vap->va_name, MAXPATHLEN) == 0) {
@@ -566,7 +584,15 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 	 */
 	if (VATTR_IS_ACTIVE(vap, va_dataprotect_class))
 		VATTR_RETURN(vap, va_dataprotect_class, ZFS_PROTECTION_CLASS_D);
-	if (VATTR_IS_ACTIVE(vap, va_parentid))
+	/*
+	 * A regular file whose name was searched for and not found is
+	 * in no directory that the stored parent, the table or the hint
+	 * names.  The parent id is then left unsupported, as the name
+	 * is: from a parent id without a name xnu builds the path of
+	 * that directory, and fsgetpath() of a multiply-linked file
+	 * returned the path of a directory that does not hold the file.
+	 */
+	if (VATTR_IS_ACTIVE(vap, va_parentid) && !lost)
 		VATTR_SET_SUPPORTED(vap, va_parentid);
 
 	uint64_t missing = 0;

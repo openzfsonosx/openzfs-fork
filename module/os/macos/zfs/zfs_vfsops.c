@@ -117,7 +117,7 @@ static uint32_t zfs_hardlink_sequence = 1ULL<<31;
 
 /*
  * Records all mounts together keep at most; more are not added.  0
- * stands for as many as fit in 1/64 of physmem, at 128 bytes a record.
+ * stands for as many as fit in 1/1024 of physmem, at 128 bytes a record.
  */
 uint_t zfs_hardlink_max = 0;
 /* Records in all mounts */
@@ -197,7 +197,7 @@ zfs_hardlink_add(zfsvfs_t *zfsvfs, uint64_t parent, uint64_t fileid,
 		linkid = hl->hl_linkid;
 	} else if (zfs_hardlink_count >=
 	    (zfs_hardlink_max != 0 ? zfs_hardlink_max :
-	    ptob((uint64_t)physmem) / 64 / 128)) {
+	    ptob((uint64_t)physmem) / 1024 / 128)) {
 		linkid = 0;
 	} else {
 		while (linkid == 0 ||
@@ -357,7 +357,7 @@ zfs_hardlink_list_free(hardlink_ref_t *refs, int n)
  * have been given to a new object of any type.  The type of the object
  * is therefore checked before the object is read as a directory.
  */
-static int
+int
 zfs_dir_name_of(zfsvfs_t *zfsvfs, uint64_t dir, uint64_t id, char *name)
 {
 	dmu_object_info_t doi;
@@ -367,6 +367,18 @@ zfs_dir_name_of(zfsvfs_t *zfsvfs, uint64_t dir, uint64_t id, char *name)
 		return (SET_ERROR(ENOENT));
 	return (zap_value_search(zfsvfs->z_os, dir, id,
 	    ZFS_DIRENT_OBJ(-1ULL), name, MAXPATHLEN));
+}
+
+/* The number of entries of directory 'dir', if 'dir' is a directory */
+int
+zfs_dir_entries(zfsvfs_t *zfsvfs, uint64_t dir, uint64_t *count)
+{
+	dmu_object_info_t doi;
+
+	if (dir == 0 || dmu_object_info(zfsvfs->z_os, dir, &doi) != 0 ||
+	    doi.doi_type != DMU_OT_DIRECTORY_CONTENTS)
+		return (SET_ERROR(ENOENT));
+	return (zap_count(zfsvfs->z_os, dir, count));
 }
 
 /* Whether the entry 'name' of directory 'dir' is object 'id' */
@@ -405,14 +417,15 @@ zfs_dir_has_name(zfsvfs_t *zfsvfs, uint64_t dir, const char *name,
  * a crash can discard the correction.  The stored parent is therefore
  * treated as a hint: the directory 'parent' is searched first, then
  * each directory named by the file's records in the mount's table of
- * hard links.
+ * hard links, then each directory of the file's hint.
  *
  * Returns 0 with the directory in *dirp and the name in 'name' (a
  * buffer of MAXPATHLEN), or ENOENT.  After ENOENT, only a lookup of
  * one of the file's names can establish where the file is.
  *
- * Nothing is written to disk; the caller may hold z_lock.  A record
- * whose directory has no entry for the file is removed from the table.
+ * The caller must not hold z_lock.  A record whose directory has no
+ * entry for the file is removed from the table, and such a directory
+ * is taken out of the file's hint.
  */
 int
 zfs_znode_find_name(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t parent,
@@ -466,6 +479,40 @@ zfs_znode_find_name(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t parent,
 	} while (err != 0 && n == ZFS_HARDLINK_REFS && gone > 0 &&
 	    ++rounds < 1024);
 
+	/*
+	 * Last, the directories of the file's hint (see
+	 * zfs_vnops_osx_xattr.c).  A directory that has no entry for
+	 * the file is taken out of the hint, if that can be done
+	 * without waiting.
+	 */
+	if (err != 0) {
+		linkdir_t *ld;
+		linkdir_op_t *ops;
+		int nops = 0;
+
+		n = zfs_linkdirs_get(zp, &ld);
+		if (n > 0) {
+			ops = kmem_alloc(n * sizeof (linkdir_op_t), KM_SLEEP);
+			for (i = 0; i < n && err != 0; i++) {
+				if (ld[i].ld_dir == parent)
+					continue;
+				if (zfs_dir_name_of(zfsvfs, ld[i].ld_dir,
+				    zp->z_id, name) == 0) {
+					*dirp = ld[i].ld_dir;
+					err = 0;
+				} else {
+					ops[nops].lo_op = LD_DROP;
+					ops[nops++].lo_dir = ld[i].ld_dir;
+				}
+			}
+			if (nops > 0)
+				(void) zfs_linkdirs_change(zp, ops, nops,
+				    B_FALSE);
+			kmem_free(ops, n * sizeof (linkdir_op_t));
+			zfs_linkdirs_free(ld, n);
+		}
+	}
+
 	return (err);
 }
 
@@ -485,6 +532,7 @@ zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
 	zfs_dirlock_t *dl;
 	uint64_t parent;
 	dmu_tx_t *tx;
+	boolean_t stored = B_FALSE;
 
 	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
 		return;
@@ -519,6 +567,7 @@ zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
 			    SA_ZPL_PARENT(zfsvfs), &dir, sizeof (dir), tx);
 			mutex_exit(&zp->z_lock);
 			dmu_tx_commit(tx);
+			stored = B_TRUE;
 		} else {
 			dmu_tx_abort(tx);
 		}
@@ -526,6 +575,17 @@ zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
 	zfs_dirent_unlock(dl);
 	VN_RELE(ZTOV(xzp));
 	VN_RELE(ZTOV(dzp));
+
+	/*
+	 * A file with one name and a correct stored parent needs no
+	 * hint.  An unlink that left one name in a large directory
+	 * kept the hint for this moment: see zfs_fix_parent_hint().
+	 */
+	if (stored && zp->z_links == 1) {
+		linkdir_op_t op = { LD_CLEAR, 0 };
+
+		(void) zfs_linkdirs_change(zp, &op, 1, B_FALSE);
+	}
 	zfs_exit(zfsvfs, FTAG);
 }
 
@@ -3116,9 +3176,19 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 				vnode_update_identity(*vpp, NULL, name,
 				    strlen(name), 0,
 				    VNODE_UPDATE_NAME);
+				/*
+				 * An unlink removes the entry and then
+				 * clears the cached pair under z_lock:
+				 * a name that is still an entry now is
+				 * cleared later if the entry goes.
+				 */
 				mutex_enter(&zp->z_lock);
-				strlcpy(zp->z_name_cache, name, MAXPATHLEN);
-				zp->z_finder_parentid = dir;
+				if (zfs_dir_has_name(zfsvfs, dir, name,
+				    zp->z_id)) {
+					strlcpy(zp->z_name_cache, name,
+					    MAXPATHLEN);
+					zp->z_finder_parentid = dir;
+				}
 				/* Every directory has two links or more */
 				multi = (zp->z_links > 1 &&
 				    vnode_isreg(*vpp));
@@ -3132,6 +3202,8 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 			} else {
 				dprintf("vget: unable to get name for %llu\n",
 				    zp->z_id);
+				/* See zfs_linkdirs_lazy */
+				zp->z_linkdirs_wanted = B_TRUE;
 			}
 		}
 	} // rootid
