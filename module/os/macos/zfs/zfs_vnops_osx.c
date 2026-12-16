@@ -2729,6 +2729,18 @@ zfs_lost_name(struct vnode *vp, struct vnode *dvp, char *name)
 	    VTOZ(vp)->z_id, name);
 	zfs_forget_removed_name(vp, dvp, name);
 	zfs_remove_fix_parent(vp, dvp);
+
+	/*
+	 * One name is left: the file is an ordinary file again, known
+	 * by its file id, as on APFS.  The record of the remaining name
+	 * stays, so that the link id the name had still leads to the
+	 * file, also as on APFS.
+	 */
+	if (VTOZ(vp)->z_links == 1 && !VTOZ(vp)->z_unlinked) {
+		mutex_enter(&VTOZ(vp)->z_lock);
+		VTOZ(vp)->z_finder_hardlink = FALSE;
+		mutex_exit(&VTOZ(vp)->z_lock);
+	}
 }
 
 /*
