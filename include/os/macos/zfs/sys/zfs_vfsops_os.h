@@ -180,8 +180,27 @@ extern boolean_t zfs_hardlink_remove(struct zfsvfs *zfsvfs, uint64_t parent,
     uint64_t fileid, const char *name);
 extern boolean_t zfs_hardlink_rename(struct zfsvfs *zfsvfs, uint64_t fileid,
     uint64_t fparent, const char *from, uint64_t tparent, const char *to);
+extern boolean_t zfs_dir_has_name(struct zfsvfs *zfsvfs, uint64_t dir,
+    const char *name, uint64_t id);
 extern int zfs_hardlink_bylinkid(struct zfsvfs *zfsvfs, uint32_t linkid,
     uint64_t *parent, uint64_t *fileid, char *name);
+
+/* A copy of a record, for use without the table's lock */
+typedef struct hardlink_ref {
+	uint64_t hr_parent;
+	char *hr_name;
+} hardlink_ref_t;
+/* Records of one file looked at when its place is sought */
+#define	ZFS_HARDLINK_REFS	8
+
+struct znode;
+extern int zfs_hardlink_list(struct zfsvfs *zfsvfs, uint64_t fileid,
+    hardlink_ref_t *refs, int max);
+extern void zfs_hardlink_list_free(hardlink_ref_t *refs, int n);
+extern int zfs_znode_find_name(struct zfsvfs *zfsvfs, struct znode *zp,
+    uint64_t parent, uint64_t *dirp, char *name);
+extern void zfs_repair_parent(struct zfsvfs *zfsvfs, struct znode *zp,
+    uint64_t dir, char *name);
 
 int zfs_vfs_uuid_unparse(uuid_t uuid, char *dst);
 int zfs_vfs_uuid_gen(const char *osname, uuid_t uuid);

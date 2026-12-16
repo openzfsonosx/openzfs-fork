@@ -198,6 +198,10 @@ pre =
 post =
 tags = ['functional', 'largest_pool']
 
+[tests/functional/macos_fileid]
+tests = ['macos_fileid_001_pos']
+tags = ['functional', 'macos_fileid']
+
 [tests/functional/macos_spotlight]
 tests = ['macos_spotlight_001_pos', 'macos_spotlight_002_pos',
     'macos_spotlight_003_pos', 'macos_spotlight_004_pos',

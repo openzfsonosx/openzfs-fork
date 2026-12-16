@@ -239,15 +239,16 @@ ba_sort32(uint32_t *a, uint32_t n)
 /*
  * The parent of zp as an object number, the way getattr reports
  * va_parentid (zfs_vnops_osx_lib.c): SA_ZPL_PARENT, except that for a
- * hard link the parent of the link last looked up (z_finder_parentid)
- * is used. A file with several links is checked through that one
- * parent only, as HFS checks the one catalog parent of its cnode.
+ * regular file the directory of the name last looked up
+ * (z_finder_parentid) is used when there is one. A file with several
+ * links is checked through that one directory only, as HFS checks the
+ * one catalog parent of its cnode.
  */
 static int
 ba_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t *parentp)
 {
 	uint64_t parent;
-	boolean_t hardlink;
+	boolean_t isreg;
 	int error;
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
@@ -255,9 +256,8 @@ ba_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t *parentp)
 	mutex_enter(&zp->z_lock);
 	error = sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs), &parent,
 	    sizeof (parent));
-	hardlink = (zp->z_links > 1 &&
-	    IFTOVT((mode_t)zp->z_mode) == VREG) || zp->z_finder_hardlink;
-	if (error == 0 && hardlink && zp->z_finder_parentid != 0)
+	isreg = (IFTOVT((mode_t)zp->z_mode) == VREG);
+	if (error == 0 && isreg && zp->z_finder_parentid != 0)
 		parent = zp->z_finder_parentid;
 	mutex_exit(&zp->z_lock);
 	zfs_exit(zfsvfs, FTAG);

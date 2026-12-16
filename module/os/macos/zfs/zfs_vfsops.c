@@ -312,6 +312,223 @@ zfs_hardlink_bylinkid(zfsvfs_t *zfsvfs, uint32_t linkid, uint64_t *parent,
 	return (hl != NULL ? 0 : SET_ERROR(ENOENT));
 }
 
+/*
+ * Copies of up to 'max' of the file's records, for use without the lock.
+ * Returns how many; give them back with zfs_hardlink_list_free().
+ */
+int
+zfs_hardlink_list(zfsvfs_t *zfsvfs, uint64_t fileid, hardlink_ref_t *refs,
+    int max)
+{
+	hardlinks_t search, *hl;
+	avl_index_t loc;
+	int n = 0;
+
+	search.hl_fileid = fileid;
+	search.hl_parent = 0;
+	search.hl_name = NULL;
+
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
+	hl = avl_find(&zfsvfs->z_hardlinks, &search, &loc);
+	if (hl == NULL)
+		hl = avl_nearest(&zfsvfs->z_hardlinks, loc, AVL_AFTER);
+	for (; hl != NULL && hl->hl_fileid == fileid && n < max;
+	    hl = AVL_NEXT(&zfsvfs->z_hardlinks, hl)) {
+		refs[n].hr_parent = hl->hl_parent;
+		refs[n].hr_name = kmem_strdup(hl->hl_name);
+		n++;
+	}
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+	return (n);
+}
+
+void
+zfs_hardlink_list_free(hardlink_ref_t *refs, int n)
+{
+	while (n-- > 0)
+		kmem_strfree(refs[n].hr_name);
+}
+
+/*
+ * The name object 'id' has in directory 'dir', if 'dir' is a directory
+ * and has one.  The number 'dir' may come from a parent attribute that
+ * an unlink did not update, or from an old record of the mount's table.
+ * The object with that number may have been freed, and the number may
+ * have been given to a new object of any type.  The type of the object
+ * is therefore checked before the object is read as a directory.
+ */
+static int
+zfs_dir_name_of(zfsvfs_t *zfsvfs, uint64_t dir, uint64_t id, char *name)
+{
+	dmu_object_info_t doi;
+
+	if (dir == 0 || dmu_object_info(zfsvfs->z_os, dir, &doi) != 0 ||
+	    doi.doi_type != DMU_OT_DIRECTORY_CONTENTS)
+		return (SET_ERROR(ENOENT));
+	return (zap_value_search(zfsvfs->z_os, dir, id,
+	    ZFS_DIRENT_OBJ(-1ULL), name, MAXPATHLEN));
+}
+
+/* Whether the entry 'name' of directory 'dir' is object 'id' */
+boolean_t
+zfs_dir_has_name(zfsvfs_t *zfsvfs, uint64_t dir, const char *name,
+    uint64_t id)
+{
+	dmu_object_info_t doi;
+	matchtype_t mt = 0;
+	uint64_t zoid = 0;
+
+	if (dir == 0 || dmu_object_info(zfsvfs->z_os, dir, &doi) != 0 ||
+	    doi.doi_type != DMU_OT_DIRECTORY_CONTENTS)
+		return (B_FALSE);
+	if (zfsvfs->z_norm != 0) {
+		mt = MT_NORMALIZE;
+		if (zfsvfs->z_case != ZFS_CASE_INSENSITIVE)
+			mt |= MT_MATCH_CASE;
+	}
+	if (zap_lookup_norm(zfsvfs->z_os, dir, name, 8, 1, &zoid, mt,
+	    NULL, 0, NULL) != 0)
+		return (B_FALSE);
+	return (ZFS_DIRENT_OBJ(zoid) == id);
+}
+
+/*
+ * Find a directory that holds the file, and the file's name there.
+ *
+ * ZFS stores one parent directory per file and no name.
+ * zfs_link_create() stores the directory of the newest name as the
+ * parent, and zfs_link_destroy() does not change the stored parent.
+ * After an unlink the stored parent can therefore name a directory that
+ * has no entry for the file, or an object that is not a directory.
+ * This port corrects the stored parent when this port unlinks (see
+ * zfs_remove_fix_parent()).  Other ports and older builds do not, and
+ * a crash can discard the correction.  The stored parent is therefore
+ * treated as a hint: the directory 'parent' is searched first, then
+ * each directory named by the file's records in the mount's table of
+ * hard links.
+ *
+ * Returns 0 with the directory in *dirp and the name in 'name' (a
+ * buffer of MAXPATHLEN), or ENOENT.  After ENOENT, only a lookup of
+ * one of the file's names can establish where the file is.
+ *
+ * Nothing is written to disk; the caller may hold z_lock.  A record
+ * whose directory has no entry for the file is removed from the table.
+ */
+int
+zfs_znode_find_name(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t parent,
+    uint64_t *dirp, char *name)
+{
+	hardlink_ref_t refs[ZFS_HARDLINK_REFS];
+	int i, j, n, err, gone, rounds = 0;
+
+	if (zfs_dir_name_of(zfsvfs, parent, zp->z_id, name) == 0) {
+		*dirp = parent;
+		return (0);
+	}
+
+	/*
+	 * The records are looked at a few at a time.  A directory that
+	 * has no entry for the file makes every record that names the
+	 * directory untrue: those records are dropped, so that the next
+	 * few come up.
+	 */
+	err = SET_ERROR(ENOENT);
+	do {
+		gone = 0;
+		n = zfs_hardlink_list(zfsvfs, zp->z_id, refs,
+		    ZFS_HARDLINK_REFS);
+		for (i = 0; i < n && err != 0; i++) {
+			for (j = 0; j < i; j++) {
+				if (refs[j].hr_parent == refs[i].hr_parent)
+					break;
+			}
+			if (j < i)
+				continue;
+			/*
+			 * A record that names 'parent' may be newer than
+			 * the search of 'parent' above: search again.
+			 */
+			if (zfs_dir_name_of(zfsvfs, refs[i].hr_parent,
+			    zp->z_id, name) == 0) {
+				*dirp = refs[i].hr_parent;
+				err = 0;
+				break;
+			}
+			for (j = i; j < n; j++) {
+				if (refs[j].hr_parent == refs[i].hr_parent &&
+				    zfs_hardlink_remove(zfsvfs,
+				    refs[j].hr_parent, zp->z_id,
+				    refs[j].hr_name))
+					gone++;
+			}
+		}
+		zfs_hardlink_list_free(refs, n);
+	} while (err != 0 && n == ZFS_HARDLINK_REFS && gone > 0 &&
+	    ++rounds < 1024);
+
+	return (err);
+}
+
+/*
+ * The file was found in 'dir', and the file's stored parent names
+ * another directory: store 'dir' as the parent.  The callers are
+ * lookups, which must not wait for a transaction: when none can be
+ * assigned at once, nothing is stored, and a later lookup tries again.
+ * The entry 'name' of 'dir' is locked and checked first, so that a
+ * rename which moves the file out of 'dir' at the same time cannot
+ * leave 'dir' stored as the parent.
+ */
+void
+zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
+{
+	znode_t *dzp, *xzp = NULL;
+	zfs_dirlock_t *dl;
+	uint64_t parent;
+	dmu_tx_t *tx;
+
+	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
+		return;
+
+	if (zp->z_unlinked || (zp->z_pflags & ZFS_XATTR) ||
+	    zfsvfs->z_issnap || zfs_is_readonly(zfsvfs) ||
+	    sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs), &parent,
+	    sizeof (parent)) != 0 || parent == dir) {
+		zfs_exit(zfsvfs, FTAG);
+		return;
+	}
+
+	if (zfs_zget(zfsvfs, dir, &dzp) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return;
+	}
+	if (!vnode_isdir(ZTOV(dzp)) || dzp->z_unlinked ||
+	    (dzp->z_pflags & ZFS_XATTR) ||
+	    zfs_dirent_lock(&dl, dzp, name, &xzp, ZEXISTS | ZSHARED,
+	    NULL, NULL) != 0) {
+		VN_RELE(ZTOV(dzp));
+		zfs_exit(zfsvfs, FTAG);
+		return;
+	}
+
+	if (xzp == zp) {
+		tx = dmu_tx_create(zfsvfs->z_os);
+		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
+		if (dmu_tx_assign(tx, DMU_TX_NOWAIT) == 0) {
+			mutex_enter(&zp->z_lock);
+			(void) sa_update(zp->z_sa_hdl,
+			    SA_ZPL_PARENT(zfsvfs), &dir, sizeof (dir), tx);
+			mutex_exit(&zp->z_lock);
+			dmu_tx_commit(tx);
+		} else {
+			dmu_tx_abort(tx);
+		}
+	}
+	zfs_dirent_unlock(dl);
+	VN_RELE(ZTOV(xzp));
+	VN_RELE(ZTOV(dzp));
+	zfs_exit(zfsvfs, FTAG);
+}
+
 static void
 zfs_hardlink_destroy(zfsvfs_t *zfsvfs)
 {
@@ -2842,6 +3059,18 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 	} else {
 		uint64_t parent;
 
+		/*
+		 * The record found by link id is a hint like every
+		 * record: the directory must still have the name, and
+		 * the name must still be this file's.
+		 */
+		if (findnode && !zfs_dir_has_name(zfsvfs, hl_parent,
+		    hl_name, zp->z_id)) {
+			(void) zfs_hardlink_remove(zfsvfs, hl_parent,
+			    zp->z_id, hl_name);
+			findnode = B_FALSE;
+		}
+
 		// if its a hardlink cache
 		if (findnode) {
 
@@ -2869,21 +3098,41 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 
 		} else {
 
-			/* Lookup name from ID, grab parent */
+			uint64_t dir;
+			boolean_t multi;
+
+			/*
+			 * No name is cached: find one, and the directory
+			 * that holds the name.  The parent attribute is
+			 * tried first and is not believed unseen.
+			 */
 			VERIFY(sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
 			    &parent, sizeof (parent)) == 0);
 
-			if (zap_value_search(zfsvfs->z_os, parent, zp->z_id,
-			    ZFS_DIRENT_OBJ(-1ULL), name, MAXPATHLEN) == 0) {
+			if (zfs_znode_find_name(zfsvfs, zp, parent, &dir,
+			    name) == 0) {
 
 				dprintf("vget: set name '%s'\n", name);
 				vnode_update_identity(*vpp, NULL, name,
 				    strlen(name), 0,
 				    VNODE_UPDATE_NAME);
+				mutex_enter(&zp->z_lock);
+				strlcpy(zp->z_name_cache, name, MAXPATHLEN);
+				zp->z_finder_parentid = dir;
+				/* Every directory has two links or more */
+				multi = (zp->z_links > 1 &&
+				    vnode_isreg(*vpp));
+				mutex_exit(&zp->z_lock);
+				if (multi)
+					(void) zfs_hardlink_add(zfsvfs, dir,
+					    zp->z_id, name, 0);
+				if (dir != parent)
+					zfs_repair_parent(zfsvfs, zp, dir,
+					    name);
 			} else {
 				dprintf("vget: unable to get name for %llu\n",
 				    zp->z_id);
-			} // !zap_search
+			}
 		}
 	} // rootid
 
