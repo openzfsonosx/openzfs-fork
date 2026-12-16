@@ -829,6 +829,8 @@ zfs_link_create(zfs_dirlock_t *dl, znode_t *zp, dmu_tx_t *tx, int flag)
 	 * which will rollback the SA updates done above.
 	 */
 	if (error != 0) {
+		if (!(flag & ZRENAMING) && !(flag & ZNEW))
+			zp->z_links--;
 		mutex_exit(&zp->z_lock);
 		return (error);
 	}
