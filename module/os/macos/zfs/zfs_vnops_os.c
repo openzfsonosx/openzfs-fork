@@ -863,6 +863,7 @@ zfs_remove(znode_t *dzp, char *name, cred_t *cr, int flags)
 	uint64_t	txtype;
 	struct componentname	*realnmp = NULL;
 	struct componentname	realnm = { 0 };
+	linkdirs_tx_t	lt = { NULL, 0 };
 	int		error;
 	int		zflg = ZEXISTS;
 	boolean_t	waited = B_FALSE;
@@ -933,9 +934,24 @@ top:
 	 * allow for either case.
 	 */
 	obj = zp->z_id;
+
+	/*
+	 * A file that keeps a name: its hint of the directories that
+	 * hold its names (see zfs_vnops_osx_xattr.c) has one name less
+	 * in dzp, in this transaction, as zfs_link() adds one.
+	 */
+	if (vnode_isreg(ZTOV(zp)) && !(zp->z_pflags & ZFS_XATTR) &&
+	    zp->z_links > 1) {
+		linkdir_op_t op = { LD_SUB, dzp->z_id };
+
+		zfs_linkdirs_tx_prepare(zp, &op, 1, &lt);
+	}
+
 	tx = dmu_tx_create(zfsvfs->z_os);
 	dmu_tx_hold_zap(tx, dzp->z_id, FALSE, name);
-	dmu_tx_hold_sa(tx, zp->z_sa_hdl, ZFS_SEQ_MAY_GROW(zp));
+	dmu_tx_hold_sa(tx, zp->z_sa_hdl, ZFS_SEQ_MAY_GROW(zp) ||
+	    lt.lt_obj != NULL);
+	zfs_linkdirs_tx_hold(&lt, tx);
 	dmu_tx_hold_sa(tx, dzp->z_sa_hdl, ZFS_SEQ_MAY_GROW(dzp));
 	zfs_sa_upgrade_txholds(tx, zp);
 	zfs_sa_upgrade_txholds(tx, dzp);
@@ -972,6 +988,7 @@ top:
 	error = dmu_tx_assign(tx, (waited ? DMU_TX_NOTHROTTLE : 0) |
 	    DMU_TX_NOWAIT);
 	if (error) {
+		zfs_linkdirs_tx_done(zp, &lt, NULL);
 		zfs_dirent_unlock(dl);
 		if (error == ERESTART) {
 			waited = B_TRUE;
@@ -997,6 +1014,7 @@ top:
 	 * Remove the directory entry.
 	 */
 	error = zfs_link_destroy(dl, zp, tx, zflg, &unlinked);
+	zfs_linkdirs_tx_done(zp, &lt, error == 0 ? tx : NULL);
 
 	if (error) {
 		dmu_tx_commit(tx);
@@ -3158,6 +3176,7 @@ zfs_rename(znode_t *sdzp, char *snm, znode_t *tdzp, char *tnm,
 	int		zflg = 0;
 	boolean_t	waited = B_FALSE;
 	boolean_t	exchange = (rflags & RENAME_EXCHANGE) != 0;
+	linkdirs_tx_t	lts = { NULL, 0 }, ltt = { NULL, 0 };
 
 	if (snm == NULL || tnm == NULL)
 		return (SET_ERROR(EINVAL));
@@ -3442,7 +3461,39 @@ top:
 		}
 	}
 
+	/*
+	 * The hints of the files that change directory or lose a name
+	 * (see zfs_vnops_osx_xattr.c), in this transaction.  A file
+	 * with one name has no hint.  When both files have a hint the
+	 * two are locked in the order of the object numbers, because
+	 * another rename can meet the same two files by other names
+	 * the other way round.
+	 */
+	{
+		linkdir_op_t sops[2] = { { LD_SUB, sdzp->z_id },
+		    { LD_ADD, tdzp->z_id } };
+		linkdir_op_t tops[2] = { { LD_SUB, tdzp->z_id },
+		    { LD_ADD, sdzp->z_id } };
+		boolean_t sh = (sdzp != tdzp && szp != tzp &&
+		    vnode_isreg(ZTOV(szp)) && szp->z_links > 1 &&
+		    !(szp->z_pflags & ZFS_XATTR));
+		boolean_t th = (tzp != NULL && tzp != szp &&
+		    (sdzp != tdzp || !exchange) &&
+		    vnode_isreg(ZTOV(tzp)) && tzp->z_links > 1 &&
+		    !(tzp->z_pflags & ZFS_XATTR));
+
+		if (sh && (!th || szp->z_id < tzp->z_id))
+			zfs_linkdirs_tx_prepare(szp, sops, 2, &lts);
+		if (th)
+			zfs_linkdirs_tx_prepare(tzp, tops, exchange ? 2 : 1,
+			    &ltt);
+		if (sh && th && szp->z_id >= tzp->z_id)
+			zfs_linkdirs_tx_prepare(szp, sops, 2, &lts);
+	}
+
 	tx = dmu_tx_create(zfsvfs->z_os);
+	zfs_linkdirs_tx_hold(&lts, tx);
+	zfs_linkdirs_tx_hold(&ltt, tx);
 #ifdef __APPLE__
 	/* ADDTIME might grow SA, which also covers SA_ZPL_SEQ */
 	dmu_tx_hold_sa(tx, szp->z_sa_hdl, B_TRUE);
@@ -3459,7 +3510,8 @@ top:
 	if (tzp) {
 		/* An exchange sets ADDTIME on tzp too, which may grow SA */
 		dmu_tx_hold_sa(tx, tzp->z_sa_hdl,
-		    exchange ? B_TRUE : ZFS_SEQ_MAY_GROW(tzp));
+		    (exchange || ltt.lt_obj != NULL) ? B_TRUE :
+		    ZFS_SEQ_MAY_GROW(tzp));
 		zfs_sa_upgrade_txholds(tx, tzp);
 	}
 
@@ -3468,6 +3520,9 @@ top:
 	error = dmu_tx_assign(tx, (waited ? DMU_TX_NOTHROTTLE : 0) |
 	    DMU_TX_NOWAIT);
 	if (error) {
+		zfs_linkdirs_tx_done(szp, &lts, NULL);
+		if (tzp != NULL)
+			zfs_linkdirs_tx_done(tzp, &ltt, NULL);
 		if (tzl != NULL)
 			zfs_rename_unlock(&tzl);
 		if (zl != NULL)
@@ -3583,6 +3638,9 @@ top:
 	}
 
 exchanged:
+	zfs_linkdirs_tx_done(szp, &lts, error == 0 ? tx : NULL);
+	if (tzp != NULL)
+		zfs_linkdirs_tx_done(tzp, &ltt, error == 0 ? tx : NULL);
 	if (error == 0) {
 		/*
 		 * Update cached name - for vget, and access
@@ -3898,6 +3956,7 @@ zfs_link(znode_t *tdzp, znode_t *szp, char *name, cred_t *cr,
 	uid_t		owner;
 	boolean_t	waited = B_FALSE;
 	boolean_t	is_tmpfile = 0;
+	linkdirs_tx_t	lt = { NULL, 0 };
 
 	ASSERT(S_ISDIR(tdzp->z_mode));
 
@@ -3996,18 +4055,58 @@ top:
 		return (error);
 	}
 
+	/*
+	 * The file's hint of the directories that hold its names (see
+	 * zfs_vnops_osx_xattr.c) gets the new directory in this
+	 * transaction, so that the link and the hint's record of the
+	 * link reach the disk together, and so that a link replayed
+	 * from the intent log, which comes here and not through
+	 * zfs_vnop_link(), records itself too.
+	 *
+	 * The directory of an older name is recorded with it, because
+	 * zfs_link_create() is about to replace the stored parent, which
+	 * may be the only pointer to that name.  A file with one name
+	 * has the name in the directory of the cached name, if a name
+	 * is cached; otherwise the stored parent is recorded as a lower
+	 * bound, which a later search may find untrue and remove.  A
+	 * file with several names may have one in each of the two.
+	 */
+	if (vnode_isreg(svp) && !(szp->z_pflags & ZFS_XATTR)) {
+		linkdir_op_t ops[3];
+		uint64_t odir, oparent = 0;
+
+		mutex_enter(&szp->z_lock);
+		odir = (szp->z_name_cache[0] != 0) ?
+		    szp->z_finder_parentid : 0;
+		mutex_exit(&szp->z_lock);
+		(void) sa_lookup(szp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
+		    &oparent, sizeof (oparent));
+
+		ops[0].lo_op = (szp->z_links == 1) ? LD_SEEN1 : LD_SEEN;
+		ops[0].lo_dir = odir;
+		ops[1].lo_op = LD_SEEN;
+		ops[1].lo_dir = (szp->z_links > 1 || odir == 0) ?
+		    oparent : 0;
+		ops[2].lo_op = LD_ADD;
+		ops[2].lo_dir = tdzp->z_id;
+		zfs_linkdirs_tx_prepare(szp, ops, 3, &lt);
+	}
+
 	tx = dmu_tx_create(zfsvfs->z_os);
-	dmu_tx_hold_sa(tx, szp->z_sa_hdl, ZFS_SEQ_MAY_GROW(szp));
+	dmu_tx_hold_sa(tx, szp->z_sa_hdl, ZFS_SEQ_MAY_GROW(szp) ||
+	    lt.lt_obj != NULL);
 	dmu_tx_hold_sa(tx, tdzp->z_sa_hdl, ZFS_SEQ_MAY_GROW(tdzp));
 	dmu_tx_hold_zap(tx, tdzp->z_id, TRUE, name);
 	if (is_tmpfile)
 		dmu_tx_hold_zap(tx, zfsvfs->z_unlinkedobj, FALSE, NULL);
+	zfs_linkdirs_tx_hold(&lt, tx);
 
 	zfs_sa_upgrade_txholds(tx, szp);
 	zfs_sa_upgrade_txholds(tx, tdzp);
 	error = dmu_tx_assign(tx, (waited ? DMU_TX_NOTHROTTLE : 0) |
 	    DMU_TX_NOWAIT);
 	if (error) {
+		zfs_linkdirs_tx_done(szp, &lt, NULL);
 		zfs_dirent_unlock(dl);
 		if (error == ERESTART) {
 			waited = B_TRUE;
@@ -4034,12 +4133,26 @@ top:
 	}
 
 	error = zfs_link_create(dl, szp, tx, 0);
+	zfs_linkdirs_tx_done(szp, &lt, error == 0 ? tx : NULL);
 
 	if (error == 0) {
 		uint64_t txtype = TX_LINK;
 		if (flags & FIGNORECASE)
 			txtype |= TX_CI;
 		zfs_log_link(zilog, tx, txtype, tdzp, szp, name);
+		/*
+		 * xnu builds the path of a vnode from the vnode's
+		 * cached parent and name unless the vnode is marked as
+		 * having several names; only then is the file system
+		 * asked for a name and directory that still exist.
+		 * zfs_znode_getvnode() marks a vnode made for a file
+		 * with several names.  This vnode was made when the
+		 * file had one name; mark it here, so that a link
+		 * replayed from the intent log is covered as well as
+		 * one made by zfs_vnop_link().
+		 */
+		if (ZTOV(szp) != NULL && vnode_isreg(ZTOV(szp)))
+			vnode_setmultipath(ZTOV(szp));
 	} else if (is_tmpfile) {
 		/* restore z_unlinked since when linking failed */
 		szp->z_unlinked = B_TRUE;

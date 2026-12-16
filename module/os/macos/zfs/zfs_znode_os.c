@@ -564,6 +564,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	zp->z_name_cache[0] = 0;
 	zp->z_finder_parentid = 0;
 	zp->z_finder_hardlink = FALSE;
+	zp->z_linkdirs_wanted = B_FALSE;
 	zp->z_skip_truncate_undo_decmpfs = B_FALSE;
 	zp->z_suspended = B_FALSE;
 	zp->z_document_id = 0;
