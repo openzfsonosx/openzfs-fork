@@ -38,7 +38,6 @@
 
 extern int zfs_vnop_force_formd_normalized_output; /* disabled by default */
 
-static uint32_t zfs_hardlink_sequence = 1ULL<<31;
 
 /*
  * Unfortunately Apple defines "KAUTH_VNODE_ACCESS (1<<31)" which
@@ -54,7 +53,6 @@ static uint32_t zfs_hardlink_sequence = 1ULL<<31;
 
 
 
-int zfs_hardlink_addmap(znode_t *zp, uint64_t parentid, uint32_t linkid);
 
 /* Originally from illumos:uts/common/sys/vfs.h */
 typedef uint64_t vfs_feature_t;
@@ -383,36 +381,22 @@ zfs_getattr_znode_unlocked(struct vnode *vp, vattr_t *vap)
 		 * target, so we need to add it to the AVL z_hardlinks.
 		 */
 		if (ishardlink) {
-			hardlinks_t *searchnode, *findnode;
-			avl_index_t loc;
+			uint32_t id;
 
-			// If we don't have a linkid, make one.
-			searchnode = kmem_alloc(sizeof (hardlinks_t), KM_SLEEP);
-			searchnode->hl_parent =
-			    INO_XNUTOZFS(vap->va_parentid, zfsvfs->z_root);
-			searchnode->hl_fileid = zp->z_id;
-			strlcpy(searchnode->hl_name, zp->z_name_cache,
-			    PATH_MAX);
-
-			rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
-			findnode = avl_find(&zfsvfs->z_hardlinks, searchnode,
-			    &loc);
-			rw_exit(&zfsvfs->z_hardlinks_lock);
-			kmem_free(searchnode, sizeof (hardlinks_t));
-
-			if (!findnode) {
-				uint32_t id;
-
-				id = atomic_inc_32_nv(&zfs_hardlink_sequence);
-
-				zfs_hardlink_addmap(zp, vap->va_parentid, id);
-				if (VATTR_IS_ACTIVE(vap, va_linkid))
-					VATTR_RETURN(vap, va_linkid, id);
-
-			} else {
-				VATTR_RETURN(vap, va_linkid,
-				    findnode->hl_linkid);
-			}
+			/*
+			 * The id this name has, or a new one for it.
+			 * Without a record the name has no id of its
+			 * own, and the file id is reported.
+			 */
+			id = zfs_hardlink_add(zfsvfs,
+			    INO_XNUTOZFS(vap->va_parentid, zfsvfs->z_root),
+			    zp->z_id, zp->z_name_cache, 0);
+			if (zp->z_name_cache[0] != 0)
+				zp->z_finder_hardlink = TRUE;
+			if (id != 0)
+				VATTR_RETURN(vap, va_linkid, id);
+			else
+				VATTR_RETURN(vap, va_linkid, vap->va_fileid);
 
 		} else { // !ishardlink - use same as fileid
 
@@ -2065,59 +2049,6 @@ zfs_setattr_set_documentid(znode_t *zp, boolean_t update_flags)
 	} // if z_use_sa && !readonly
 
 	return (error);
-}
-
-int
-zfs_hardlink_addmap(znode_t *zp, uint64_t parentid, uint32_t linkid)
-{
-	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
-	hardlinks_t *searchnode, *findnode;
-	avl_index_t loc;
-
-	if (zp->z_name_cache[0] == 0) {
-		dprintf("Addmap: skipping id %llu due to no name.\n",
-		    zp->z_id);
-		return (0);
-	}
-
-	dprintf("Addmap('%s' parentid %llu linkid %u (ZFS parentid %llu)\n",
-	    zp->z_name_cache, parentid, linkid,
-	    INO_XNUTOZFS(parentid, zfsvfs->z_root));
-	parentid = INO_XNUTOZFS(parentid, zfsvfs->z_root);
-
-	if (linkid == 0)
-		linkid = atomic_inc_32_nv(&zfs_hardlink_sequence);
-
-	searchnode = kmem_alloc(sizeof (hardlinks_t), KM_SLEEP);
-	searchnode->hl_parent = parentid;
-	searchnode->hl_fileid = zp->z_id;
-	strlcpy(searchnode->hl_name, zp->z_name_cache, PATH_MAX);
-
-	rw_enter(&zfsvfs->z_hardlinks_lock, RW_WRITER);
-	findnode = avl_find(&zfsvfs->z_hardlinks, searchnode, &loc);
-	kmem_free(searchnode, sizeof (hardlinks_t));
-	if (!findnode) {
-		// Add hash entry
-		zp->z_finder_hardlink = TRUE;
-		findnode = kmem_alloc(sizeof (hardlinks_t), KM_SLEEP);
-
-		findnode->hl_parent = parentid;
-		findnode->hl_fileid = zp->z_id;
-		strlcpy(findnode->hl_name, zp->z_name_cache, PATH_MAX);
-
-		findnode->hl_linkid = linkid;
-
-		avl_add(&zfsvfs->z_hardlinks, findnode);
-		avl_add(&zfsvfs->z_hardlinks_linkid, findnode);
-		dprintf("ZFS: Inserted new hardlink node (%llu,%llu,'%s') "
-		    "<-> (%x,%u)\n",
-		    findnode->hl_parent,
-		    findnode->hl_fileid, findnode->hl_name,
-		    findnode->hl_linkid, findnode->hl_linkid);
-	}
-	rw_exit(&zfsvfs->z_hardlinks_lock);
-
-	return (findnode ? 1 : 0);
 }
 
 /* dst buffer must be at least UUID_PRINTABLE_STRING_LENGTH bytes */
