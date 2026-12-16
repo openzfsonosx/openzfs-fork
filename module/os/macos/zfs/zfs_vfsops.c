@@ -69,16 +69,18 @@ static int hardlinks_compare(const void *arg1, const void *arg2)
 	const hardlinks_t *node1 = arg1;
 	const hardlinks_t *node2 = arg2;
 	int value;
-	if (node1->hl_parent > node2->hl_parent)
-		return (1);
-	if (node1->hl_parent < node2->hl_parent)
-		return (-1);
 	if (node1->hl_fileid > node2->hl_fileid)
 		return (1);
 	if (node1->hl_fileid < node2->hl_fileid)
 		return (-1);
+	if (node1->hl_parent > node2->hl_parent)
+		return (1);
+	if (node1->hl_parent < node2->hl_parent)
+		return (-1);
 
-	value = strncmp(node1->hl_name, node2->hl_name, PATH_MAX);
+	/* A search node may come without a name: it sorts first */
+	value = strcmp(node1->hl_name != NULL ? node1->hl_name : "",
+	    node2->hl_name != NULL ? node2->hl_name : "");
 	if (value < 0)
 		return (-1);
 	if (value > 0)
@@ -99,6 +101,241 @@ static int hardlinks_compare_linkid(const void *arg1, const void *arg2)
 		return (-1);
 	return (0);
 }
+
+/*
+ * The link table of a mount: one record for each name of a file with
+ * several names that has been seen since the mount, in z_hardlinks
+ * (sorted by file, directory and name, so that the records of one file
+ * are neighbours) and in z_hardlinks_linkid (by link id), both under
+ * z_hardlinks_lock.  A record is a hint: nothing on disk backs it, and a
+ * user checks it against the directory.  Link ids have the top bit set,
+ * which is how zfs_vfs_vget() tells them from file ids.  A name that
+ * has no record, because the table is full, has no link id: getattr
+ * then reports the file id, as for a file with one name.
+ */
+static uint32_t zfs_hardlink_sequence = 1ULL<<31;
+
+/*
+ * Records all mounts together keep at most; more are not added.  0
+ * stands for as many as fit in 1/64 of physmem, at 128 bytes a record.
+ */
+uint_t zfs_hardlink_max = 0;
+/* Records in all mounts */
+uint64_t zfs_hardlink_count = 0;
+
+static hardlinks_t *
+hardlinks_find(zfsvfs_t *zfsvfs, uint64_t parent, uint64_t fileid,
+    const char *name, avl_index_t *loc)
+{
+	hardlinks_t search;
+
+	search.hl_parent = parent;
+	search.hl_fileid = fileid;
+	search.hl_name = (char *)name;
+	return (avl_find(&zfsvfs->z_hardlinks, &search, loc));
+}
+
+static hardlinks_t *
+hardlinks_find_linkid(zfsvfs_t *zfsvfs, uint32_t linkid)
+{
+	hardlinks_t search;
+
+	search.hl_linkid = linkid;
+	return (avl_find(&zfsvfs->z_hardlinks_linkid, &search, NULL));
+}
+
+static void
+hardlinks_free(hardlinks_t *hl)
+{
+	kmem_strfree(hl->hl_name);
+	kmem_free(hl, sizeof (*hl));
+	atomic_dec_64(&zfs_hardlink_count);
+}
+
+/* The next link id.  The sequence may wrap; the top bit is always set. */
+static uint32_t
+hardlinks_next_id(void)
+{
+	return (atomic_inc_32_nv(&zfs_hardlink_sequence) | (1U << 31));
+}
+
+/*
+ * The link id of the name in the directory, making the record if there
+ * is none; 'linkid' is the id to give a new record, or 0 for the next
+ * free one.  Returns 0 when the name has no record and none can be
+ * made: there is no name, or the table is full.  The caller then has no
+ * link id for the name.  An id is taken from the sequence only for a
+ * record that is made, so that calls which make no record cannot use
+ * the sequence up.
+ */
+uint32_t
+zfs_hardlink_add(zfsvfs_t *zfsvfs, uint64_t parent, uint64_t fileid,
+    const char *name, uint32_t linkid)
+{
+	hardlinks_t *hl;
+	avl_index_t loc;
+	uint32_t id;
+
+	if (name == NULL || name[0] == 0)
+		return (0);
+
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
+	hl = hardlinks_find(zfsvfs, parent, fileid, name, NULL);
+	id = (hl != NULL) ? hl->hl_linkid : 0;
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+	if (id != 0)
+		return (id);
+
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_WRITER);
+	hl = hardlinks_find(zfsvfs, parent, fileid, name, &loc);
+	/*
+	 * The count below is of all mounts and is compared under the lock
+	 * of one: several mounts at once can pass the ceiling by a record
+	 * each.  The ceiling bounds memory and need not be exact.
+	 */
+	if (hl != NULL) {
+		linkid = hl->hl_linkid;
+	} else if (zfs_hardlink_count >=
+	    (zfs_hardlink_max != 0 ? zfs_hardlink_max :
+	    ptob((uint64_t)physmem) / 64 / 128)) {
+		linkid = 0;
+	} else {
+		while (linkid == 0 ||
+		    hardlinks_find_linkid(zfsvfs, linkid) != NULL)
+			linkid = hardlinks_next_id();
+		hl = kmem_alloc(sizeof (hardlinks_t), KM_SLEEP);
+		hl->hl_parent = parent;
+		hl->hl_fileid = fileid;
+		hl->hl_linkid = linkid;
+		hl->hl_name = kmem_strdup(name);
+		avl_insert(&zfsvfs->z_hardlinks, hl, loc);
+		avl_add(&zfsvfs->z_hardlinks_linkid, hl);
+		atomic_inc_64(&zfs_hardlink_count);
+		dprintf("ZFS: new hardlink record (%llu,%llu,'%s') %u\n",
+		    parent, fileid, name, linkid);
+	}
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+
+	return (linkid);
+}
+
+/* Forget the name in the directory.  Returns whether it was known. */
+boolean_t
+zfs_hardlink_remove(zfsvfs_t *zfsvfs, uint64_t parent, uint64_t fileid,
+    const char *name)
+{
+	hardlinks_t *hl;
+
+	/* Most names that are removed have no record: look as reader */
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
+	hl = hardlinks_find(zfsvfs, parent, fileid, name, NULL);
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+	if (hl == NULL)
+		return (B_FALSE);
+
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_WRITER);
+	hl = hardlinks_find(zfsvfs, parent, fileid, name, NULL);
+	if (hl != NULL) {
+		avl_remove(&zfsvfs->z_hardlinks, hl);
+		avl_remove(&zfsvfs->z_hardlinks_linkid, hl);
+	}
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+	if (hl == NULL)
+		return (B_FALSE);
+	hardlinks_free(hl);
+	return (B_TRUE);
+}
+
+/*
+ * A known name of the file was renamed; its link id stays.  A record
+ * the file had under the new name goes.  Returns whether the old name
+ * was known.
+ */
+boolean_t
+zfs_hardlink_rename(zfsvfs_t *zfsvfs, uint64_t fileid, uint64_t fparent,
+    const char *from, uint64_t tparent, const char *to)
+{
+	hardlinks_t *hl, *del = NULL;
+	char *oname, *nname;
+
+	/* Most names that are renamed have no record: look as reader */
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
+	hl = hardlinks_find(zfsvfs, fparent, fileid, from, NULL);
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+	if (hl == NULL)
+		return (B_FALSE);
+
+	nname = kmem_strdup(to);
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_WRITER);
+	hl = hardlinks_find(zfsvfs, fparent, fileid, from, NULL);
+	if (hl == NULL) {
+		rw_exit(&zfsvfs->z_hardlinks_lock);
+		kmem_strfree(nname);
+		return (B_FALSE);
+	}
+	avl_remove(&zfsvfs->z_hardlinks, hl);
+	del = hardlinks_find(zfsvfs, tparent, fileid, to, NULL);
+	if (del != NULL) {
+		avl_remove(&zfsvfs->z_hardlinks, del);
+		avl_remove(&zfsvfs->z_hardlinks_linkid, del);
+	}
+	oname = hl->hl_name;
+	hl->hl_parent = tparent;
+	hl->hl_name = nname;
+	avl_add(&zfsvfs->z_hardlinks, hl);
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+
+	kmem_strfree(oname);
+	if (del != NULL)
+		hardlinks_free(del);
+	return (B_TRUE);
+}
+
+/*
+ * What the link id stands for: file, directory and name ('name' holds
+ * MAXPATHLEN).  ENOENT if it is not known.
+ */
+int
+zfs_hardlink_bylinkid(zfsvfs_t *zfsvfs, uint32_t linkid, uint64_t *parent,
+    uint64_t *fileid, char *name)
+{
+	hardlinks_t *hl;
+
+	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
+	hl = hardlinks_find_linkid(zfsvfs, linkid);
+	if (hl != NULL) {
+		*parent = hl->hl_parent;
+		*fileid = hl->hl_fileid;
+		strlcpy(name, hl->hl_name, MAXPATHLEN);
+	}
+	rw_exit(&zfsvfs->z_hardlinks_lock);
+	return (hl != NULL ? 0 : SET_ERROR(ENOENT));
+}
+
+static void
+zfs_hardlink_destroy(zfsvfs_t *zfsvfs)
+{
+	void *cookie = NULL;
+	hardlinks_t *hl;
+
+	dprintf("ZFS: Unloading hardlink AVLtree: %lu\n",
+	    avl_numnodes(&zfsvfs->z_hardlinks));
+	while ((hl = avl_destroy_nodes(&zfsvfs->z_hardlinks_linkid,
+	    &cookie)) != NULL) {
+	}
+	cookie = NULL;
+	while ((hl = avl_destroy_nodes(&zfsvfs->z_hardlinks,
+	    &cookie)) != NULL)
+		hardlinks_free(hl);
+	avl_destroy(&zfsvfs->z_hardlinks);
+	avl_destroy(&zfsvfs->z_hardlinks_linkid);
+	rw_destroy(&zfsvfs->z_hardlinks_lock);
+}
+
+ZFS_MODULE_PARAM(zfs, zfs_, hardlink_max, UINT, ZMOD_RW,
+	"Most hard link records kept, all file systems; 0: by memory");
+ZFS_MODULE_PARAM(zfs, zfs_, hardlink_count, U64, ZMOD_RD,
+	"Hard link records kept now, all file systems");
 
 extern int
 zfs_obtain_xattr(znode_t *, const char *, mode_t, cred_t *, vnode_t **, int);
@@ -1111,20 +1348,7 @@ zfsvfs_free(zfsvfs_t *zfsvfs)
 	kmem_free(zfsvfs->z_hold_trees, sizeof (avl_tree_t) * size);
 	kmem_free(zfsvfs->z_hold_locks, sizeof (kmutex_t) * size);
 
-	dprintf("ZFS: Unloading hardlink AVLtree: %lu\n",
-	    avl_numnodes(&zfsvfs->z_hardlinks));
-	void *cookie = NULL;
-	hardlinks_t *hardlink;
-	rw_destroy(&zfsvfs->z_hardlinks_lock);
-	while ((hardlink = avl_destroy_nodes(&zfsvfs->z_hardlinks_linkid,
-	    &cookie))) {
-	}
-	cookie = NULL;
-	while ((hardlink = avl_destroy_nodes(&zfsvfs->z_hardlinks, &cookie))) {
-		kmem_free(hardlink, sizeof (*hardlink));
-	}
-	avl_destroy(&zfsvfs->z_hardlinks);
-	avl_destroy(&zfsvfs->z_hardlinks_linkid);
+	zfs_hardlink_destroy(zfsvfs);
 
 	dataset_kstats_destroy(&zfsvfs->z_kstat);
 	kmem_free(zfsvfs, sizeof (zfsvfs_t));
@@ -2551,32 +2775,23 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 	 * Check to see if we expect to find this in the hardlink avl tree of
 	 * hashes. Use the MSB set high as indicator.
 	 */
-	hardlinks_t *findnode = NULL;
+	boolean_t findnode = B_FALSE;
+	uint64_t hl_parent = 0, hl_fileid = 0;
+	char *hl_name = NULL;
+
 	if ((1ULL<<31) & ino) {
-		hardlinks_t *searchnode;
-		avl_index_t loc;
-
-		searchnode = kmem_alloc(sizeof (hardlinks_t), KM_SLEEP);
-
 		dprintf("ZFS: vget looking for (%llx,%llu)\n", ino, ino);
 
-		searchnode->hl_linkid = ino;
-
-		rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
-		findnode = avl_find(&zfsvfs->z_hardlinks_linkid, searchnode,
-		    &loc);
-		rw_exit(&zfsvfs->z_hardlinks_lock);
-
-		kmem_free(searchnode, sizeof (hardlinks_t));
-
-		if (findnode) {
-			dprintf("ZFS: vget found (%llu, %llu, %u): '%s'\n",
-			    findnode->hl_parent,
-			    findnode->hl_fileid, findnode->hl_linkid,
-			    findnode->hl_name);
+		/* The record is only ours under its lock: take a copy */
+		hl_name = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+		if (zfs_hardlink_bylinkid(zfsvfs, (uint32_t)ino, &hl_parent,
+		    &hl_fileid, hl_name) == 0) {
+			dprintf("ZFS: vget found (%llu, %llu): '%s'\n",
+			    hl_parent, hl_fileid, hl_name);
+			findnode = B_TRUE;
 			// Lookup the actual zp instead
-			ino = findnode->hl_fileid;
-		} // findnode
+			ino = hl_fileid;
+		}
 	} // MSB set
 
 
@@ -2590,6 +2805,8 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 
 	if (err) {
 		dprintf("zget failed %d\n", err);
+		if (hl_name != NULL)
+			kmem_free(hl_name, MAXPATHLEN);
 		return (err);
 	}
 
@@ -2629,15 +2846,15 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 		if (findnode) {
 
 			dprintf("vget: updating vnode to '%s' parent %llu\n",
-			    findnode->hl_name, findnode->hl_parent);
+			    hl_name, hl_parent);
 
 			vnode_update_identity(*vpp,
-			    NULL, findnode->hl_name,
-			    strlen(findnode->hl_name), 0,
+			    NULL, hl_name,
+			    strlen(hl_name), 0,
 			    VNODE_UPDATE_NAME|VNODE_UPDATE_PARENT);
 			mutex_enter(&zp->z_lock);
-			strlcpy(zp->z_name_cache, findnode->hl_name, PATH_MAX);
-			zp->z_finder_parentid = findnode->hl_parent;
+			strlcpy(zp->z_name_cache, hl_name, PATH_MAX);
+			zp->z_finder_parentid = hl_parent;
 			mutex_exit(&zp->z_lock);
 
 
@@ -2673,6 +2890,8 @@ zfs_vget_internal(zfsvfs_t *zfsvfs, ino64_t ino, vnode_t **vpp)
 	kmem_free(name, MAXPATHLEN + 2);
 
 out:
+	if (hl_name != NULL)
+		kmem_free(hl_name, MAXPATHLEN);
 
 	if (err != 0) {
 		VN_RELE(ZTOV(zp));

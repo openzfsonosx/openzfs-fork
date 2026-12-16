@@ -169,9 +169,19 @@ struct hardlinks_struct {
 	uint64_t hl_parent;	// parentid of entry
 	uint64_t hl_fileid;	// the fileid (z_id) for vget
 	uint32_t hl_linkid;	// the linkid, persistent over renames
-	char hl_name[PATH_MAX]; // cached name for vget
+	char *hl_name;		// the name; in a search node, the caller's
 };
 typedef struct hardlinks_struct hardlinks_t;
+
+struct zfsvfs;
+extern uint32_t zfs_hardlink_add(struct zfsvfs *zfsvfs, uint64_t parent,
+    uint64_t fileid, const char *name, uint32_t linkid);
+extern boolean_t zfs_hardlink_remove(struct zfsvfs *zfsvfs, uint64_t parent,
+    uint64_t fileid, const char *name);
+extern boolean_t zfs_hardlink_rename(struct zfsvfs *zfsvfs, uint64_t fileid,
+    uint64_t fparent, const char *from, uint64_t tparent, const char *to);
+extern int zfs_hardlink_bylinkid(struct zfsvfs *zfsvfs, uint32_t linkid,
+    uint64_t *parent, uint64_t *fileid, char *name);
 
 int zfs_vfs_uuid_unparse(uuid_t uuid, char *dst);
 int zfs_vfs_uuid_gen(const char *osname, uuid_t uuid);

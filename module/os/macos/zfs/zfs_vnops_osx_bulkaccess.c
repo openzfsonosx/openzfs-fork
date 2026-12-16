@@ -662,10 +662,7 @@ zfs_apfs_next_link(struct vnode *vp, caddr_t data, vfs_context_t ctx)
 	if (id == 0)
 		return (SET_ERROR(ENOENT));
 
-	/*
-	 * hardlinks_t holds a PATH_MAX name: not for the stack.  Allocate
-	 * and free the search node outside the lock.
-	 */
+	/* Allocate and free the search node outside the lock */
 	if (id <= UINT32_MAX) {
 		search = kmem_zalloc(sizeof (hardlinks_t), KM_SLEEP);
 		search->hl_linkid = (uint32_t)id;

@@ -2498,9 +2498,6 @@ static int zfs_remove_hardlink(struct vnode *vp, struct vnode *dvp, char *name)
 	 * if an entry was a hardlink, we simply check if the avltree has the
 	 * name.
 	 */
-	hardlinks_t *searchnode, *findnode;
-	avl_index_t loc;
-
 	if (!vp || !VTOZ(vp))
 		return (1);
 	if (!dvp || !VTOZ(dvp))
@@ -2522,23 +2519,7 @@ static int zfs_remove_hardlink(struct vnode *vp, struct vnode *dvp, char *name)
 	    dzp->z_id, zp->z_id, name);
 
 	// Attempt to remove from hardlink avl, if its there
-	searchnode = kmem_zalloc(sizeof (hardlinks_t), KM_SLEEP);
-	searchnode->hl_parent = dzp->z_id;
-	searchnode->hl_fileid = zp->z_id;
-	strlcpy(searchnode->hl_name, name, PATH_MAX);
-
-	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
-	findnode = avl_find(&zfsvfs->z_hardlinks, searchnode, &loc);
-	rw_exit(&zfsvfs->z_hardlinks_lock);
-	kmem_free(searchnode, sizeof (hardlinks_t));
-
-	// Found it? remove it
-	if (findnode) {
-		rw_enter(&zfsvfs->z_hardlinks_lock, RW_WRITER);
-		avl_remove(&zfsvfs->z_hardlinks, findnode);
-		avl_remove(&zfsvfs->z_hardlinks_linkid, findnode);
-		rw_exit(&zfsvfs->z_hardlinks_lock);
-		kmem_free(findnode, sizeof (*findnode));
+	if (zfs_hardlink_remove(zfsvfs, dzp->z_id, zp->z_id, name)) {
 		dprintf("ZFS: removed hash '%s'\n", name);
 		mutex_enter(&zp->z_lock);
 		zp->z_name_cache[0] = 0;
@@ -2560,8 +2541,6 @@ static int zfs_rename_hardlink(struct vnode *vp, struct vnode *tvp,
 	 * if an entry was a hardlink, we simply check if the avltree has the
 	 * name.
 	 */
-	hardlinks_t *searchnode, *findnode, *delnode;
-	avl_index_t loc;
 	uint64_t parent_fid, parent_tid;
 	int ishardlink = 0;
 
@@ -2592,59 +2571,10 @@ static int zfs_rename_hardlink(struct vnode *vp, struct vnode *tvp,
 	    parent_fid, zp->z_id, from);
 
 
-	// Attempt to remove from hardlink avl, if its there
-	searchnode = kmem_zalloc(sizeof (hardlinks_t), KM_SLEEP);
-	searchnode->hl_parent = parent_fid;
-	searchnode->hl_fileid = zp->z_id;
-	strlcpy(searchnode->hl_name, from, PATH_MAX);
-
-	rw_enter(&zfsvfs->z_hardlinks_lock, RW_READER);
-	findnode = avl_find(&zfsvfs->z_hardlinks, searchnode, &loc);
-	rw_exit(&zfsvfs->z_hardlinks_lock);
-
-	// Found it? update it
-	if (findnode) {
-
-		rw_enter(&zfsvfs->z_hardlinks_lock, RW_WRITER);
-
-		// Technically, we do not need to re-do the _linkid AVL here.
-		avl_remove(&zfsvfs->z_hardlinks, findnode);
-		avl_remove(&zfsvfs->z_hardlinks_linkid, findnode);
-
-		// If we already have a hashid for "to" and the rename
-		// presumably unlinked it, we need to remove it first.
-		searchnode->hl_parent = parent_tid;
-		strlcpy(searchnode->hl_name, to, PATH_MAX);
-		delnode = avl_find(&zfsvfs->z_hardlinks, searchnode, &loc);
-		if (delnode) {
-			dprintf("ZFS: apparently %llu:'%s' exists, deleting\n",
-			    parent_tid, to);
-			avl_remove(&zfsvfs->z_hardlinks, delnode);
-			avl_remove(&zfsvfs->z_hardlinks_linkid, delnode);
-			kmem_free(delnode, sizeof (*delnode));
-		}
-
-		dprintf("ZFS: renamed hash %llu (%llu:'%s' to %llu:'%s'): %s\n",
-		    zp->z_id,
-		    parent_fid, from,
-		    parent_tid, to,
-		    delnode ? "deleted":"");
-
-		// Update source node to new hash, and name.
-		findnode->hl_parent = parent_tid;
-		strlcpy(findnode->hl_name, to, PATH_MAX);
-		// zp->z_finder_parentid = parent_tid;
-
-		avl_add(&zfsvfs->z_hardlinks, findnode);
-		avl_add(&zfsvfs->z_hardlinks_linkid, findnode);
-
-		rw_exit(&zfsvfs->z_hardlinks_lock);
-		kmem_free(searchnode, sizeof (hardlinks_t));
-
+	// Update the hardlink avl, if the name is there
+	if (zfs_hardlink_rename(zfsvfs, zp->z_id, parent_fid, from,
+	    parent_tid, to))
 		return (1);
-	}
-
-	kmem_free(searchnode, sizeof (hardlinks_t));
 	return (0);
 }
 
