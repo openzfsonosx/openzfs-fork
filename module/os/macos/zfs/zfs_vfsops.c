@@ -122,6 +122,8 @@ static uint32_t zfs_hardlink_sequence = 1ULL<<31;
 uint_t zfs_hardlink_max = 0;
 /* Records in all mounts */
 uint64_t zfs_hardlink_count = 0;
+/* Records not added because the table was full, since the kext loaded */
+uint64_t zfs_hardlink_refused = 0;
 
 static hardlinks_t *
 hardlinks_find(zfsvfs_t *zfsvfs, uint64_t parent, uint64_t fileid,
@@ -199,6 +201,7 @@ zfs_hardlink_add(zfsvfs_t *zfsvfs, uint64_t parent, uint64_t fileid,
 	    (zfs_hardlink_max != 0 ? zfs_hardlink_max :
 	    ptob((uint64_t)physmem) / 1024 / 128)) {
 		linkid = 0;
+		atomic_inc_64(&zfs_hardlink_refused);
 	} else {
 		while (linkid == 0 ||
 		    hardlinks_find_linkid(zfsvfs, linkid) != NULL)
@@ -458,6 +461,18 @@ zfs_znode_find_name(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t parent,
 			if (j < i)
 				continue;
 			/*
+			 * The name of the record is tried first: one
+			 * lookup instead of a search of the directory.
+			 */
+			if (zfs_dir_has_name(zfsvfs, refs[i].hr_parent,
+			    refs[i].hr_name, zp->z_id)) {
+				(void) strlcpy(name, refs[i].hr_name,
+				    MAXPATHLEN);
+				*dirp = refs[i].hr_parent;
+				err = 0;
+				break;
+			}
+			/*
 			 * A record that names 'parent' may be newer than
 			 * the search of 'parent' above: search again.
 			 */
@@ -532,7 +547,7 @@ zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
 	zfs_dirlock_t *dl;
 	uint64_t parent;
 	dmu_tx_t *tx;
-	boolean_t stored = B_FALSE;
+	boolean_t stored = B_FALSE, same;
 
 	if (zfs_enter_verify_zp(zfsvfs, zp, FTAG) != 0)
 		return;
@@ -540,7 +555,18 @@ zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
 	if (zp->z_unlinked || (zp->z_pflags & ZFS_XATTR) ||
 	    zfsvfs->z_issnap || zfs_is_readonly(zfsvfs) ||
 	    sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs), &parent,
-	    sizeof (parent)) != 0 || parent == dir) {
+	    sizeof (parent)) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return;
+	}
+	/*
+	 * The stored parent is right.  Nothing is to do unless an unlink
+	 * kept the hint of this file for want of a checked parent
+	 * (z_linkdirs_kept): the entry is checked below, and the hint is
+	 * then removed.
+	 */
+	same = (parent == dir);
+	if (same && !zp->z_linkdirs_kept) {
 		zfs_exit(zfsvfs, FTAG);
 		return;
 	}
@@ -558,9 +584,12 @@ zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
 		return;
 	}
 
-	if (xzp == zp) {
+	if (xzp == zp && same) {
+		stored = B_TRUE;
+	} else if (xzp == zp) {
 		tx = dmu_tx_create(zfsvfs->z_os);
 		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
+		zfs_sa_upgrade_txholds(tx, zp);
 		if (dmu_tx_assign(tx, DMU_TX_NOWAIT) == 0) {
 			mutex_enter(&zp->z_lock);
 			(void) sa_update(zp->z_sa_hdl,
@@ -584,7 +613,8 @@ zfs_repair_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t dir, char *name)
 	if (stored && zp->z_links == 1) {
 		linkdir_op_t op = { LD_CLEAR, 0 };
 
-		(void) zfs_linkdirs_change(zp, &op, 1, B_FALSE);
+		if (zfs_linkdirs_change(zp, &op, 1, B_FALSE) == 0)
+			zp->z_linkdirs_kept = B_FALSE;
 	}
 	zfs_exit(zfsvfs, FTAG);
 }
@@ -613,6 +643,8 @@ ZFS_MODULE_PARAM(zfs, zfs_, hardlink_max, UINT, ZMOD_RW,
 	"Most hard link records kept, all file systems; 0: by memory");
 ZFS_MODULE_PARAM(zfs, zfs_, hardlink_count, U64, ZMOD_RD,
 	"Hard link records kept now, all file systems");
+ZFS_MODULE_PARAM(zfs, zfs_, hardlink_refused, U64, ZMOD_RD,
+	"Hard link records not added because the table was full");
 
 extern int
 zfs_obtain_xattr(znode_t *, const char *, mode_t, cred_t *, vnode_t **, int);
