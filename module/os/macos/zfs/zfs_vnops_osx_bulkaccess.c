@@ -243,12 +243,19 @@ ba_sort32(uint32_t *a, uint32_t n)
  * (z_finder_parentid) is used when there is one. A file with several
  * links is checked through that one directory only, as HFS checks the
  * one catalog parent of its cnode.
+ *
+ * The stored parent of a regular file can name a directory that no
+ * longer holds the file (see zfs_znode_find_name()). zfs_vfs_vget()
+ * has cached a name and its directory if one could be found. When
+ * none is cached the search is made again here, and a file that is
+ * still not found has no directory to be checked through: ENOENT.
  */
 static int
 ba_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t *parentp)
 {
-	uint64_t parent;
-	boolean_t isreg;
+	uint64_t parent, dir = 0;
+	boolean_t isreg, search;
+	char *name;
 	int error;
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
@@ -259,7 +266,17 @@ ba_parent(zfsvfs_t *zfsvfs, znode_t *zp, uint64_t *parentp)
 	isreg = (IFTOVT((mode_t)zp->z_mode) == VREG);
 	if (error == 0 && isreg && zp->z_finder_parentid != 0)
 		parent = zp->z_finder_parentid;
+	search = (error == 0 && isreg && zp->z_finder_parentid == 0 &&
+	    !zp->z_unlinked && !(zp->z_pflags & ZFS_XATTR));
 	mutex_exit(&zp->z_lock);
+	if (search) {
+		/* The search reads the file's xattrs: not under z_lock */
+		name = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+		error = zfs_znode_find_name(zfsvfs, zp, parent, &dir, name);
+		kmem_free(name, MAXPATHLEN);
+		if (error == 0)
+			parent = dir;
+	}
 	zfs_exit(zfsvfs, FTAG);
 	if (error == 0)
 		*parentp = parent;

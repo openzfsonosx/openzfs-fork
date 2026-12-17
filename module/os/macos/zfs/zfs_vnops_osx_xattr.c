@@ -826,8 +826,17 @@ out:
  * user.com.apple.system.zfs.linkdirs; the owner of the file can read
  * and replace the value on both.  A value set on Linux is stored under
  * the Linux form of the name, which this port does not read as a hint.
- * A crash can leave the hint older or newer than the directories,
- * because the hint is written in a transaction of its own.  Every user
+ * Changes of the hint reach the disk in four ways:
+ * - link, unlink and rename change the hint in the transaction that
+ *   changes the directory entry (zfs_linkdirs_tx_prepare());
+ * - a lookup by name that adds its directory (zfs_linkdirs_seen()),
+ * - the removal of directories found to hold no name of the file, and
+ * - the removal of the hint from a file that is back to one name
+ *   each use a transaction of their own, which does not wait when the
+ *   caller cannot.
+ * A change of the last three kinds can therefore be missing after a
+ * crash or on a busy pool, and the stored parent is corrected in yet
+ * another transaction.  Every user
  * of the hint therefore treats each directory number as a candidate
  * only, and checks the directory before use: see
  * zfs_dir_name_of() and zfs_fix_parent_to().  A value whose size is not
@@ -849,9 +858,8 @@ out:
  * - names were changed while the hint was not kept (xattr=dir or off,
  *   or zfs_linkdirs_max 0);
  * - the file has names in more directories than zfs_linkdirs_max;
- * - a change of the hint was not stored: a crash between the
- *   transaction of the link and the transaction of the hint, or a
- *   value that did not fit (see Costs below).
+ * - a change of the hint was not stored because the value did not
+ *   fit (see Costs below).
  * Such a file is found by id while the stored parent or a record of
  * the in-memory table leads to a name.  When neither does, a lookup by
  * id fails with ENOENT until one lookup by name of the file; with the
@@ -940,7 +948,9 @@ uint_t zfs_linkdirs_max = 512;
  * does not know: 0 never; 1 only for a file that a lookup by id did
  * not find since the file was loaded (z_linkdirs_wanted); 2 at every
  * such lookup.  With 2, reading files that were linked without the
- * hint writes to each of them once.
+ * hint writes to each of them once.  z_linkdirs_wanted stays set until
+ * the znode is reclaimed: a file that was not found once has a hint
+ * that is incomplete, and each directory seen later is added once.
  */
 uint_t zfs_linkdirs_lazy = 1;
 /*

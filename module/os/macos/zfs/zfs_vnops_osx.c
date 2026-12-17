@@ -2595,7 +2595,8 @@ zfs_fix_parent_to(znode_t *zp, znode_t *dzp, uint64_t dir, char *name)
 	zfs_dirlock_t *dl;
 	dmu_tx_t *tx;
 	uint64_t parent;
-	int ret = ZFS_FIXP_NOT;
+	boolean_t waited = B_FALSE;
+	int error, ret = ZFS_FIXP_NOT;
 
 	/* The number 'dir' may by now belong to no object or to a new one */
 	if (dir == dzp->z_id)
@@ -2607,6 +2608,8 @@ zfs_fix_parent_to(znode_t *zp, znode_t *dzp, uint64_t dir, char *name)
 	    (ldzp->z_pflags & ZFS_XATTR))
 		goto out;
 
+top:
+	xzp = NULL;
 	if (zfs_dirent_lock(&dl, ldzp, name, &xzp, ZEXISTS | ZSHARED,
 	    NULL, NULL) != 0)
 		goto out;
@@ -2617,6 +2620,11 @@ zfs_fix_parent_to(znode_t *zp, znode_t *dzp, uint64_t dir, char *name)
 	 * stored the new link's directory as the parent, which is a
 	 * correct parent: 'dir' is stored only if the stored parent
 	 * is still dzp.
+	 *
+	 * A transaction is not waited for while a directory entry is
+	 * locked (see the top of zfs_vnops_os.c).  If the transaction
+	 * cannot be assigned at once, the entry is unlocked, the wait
+	 * is done, and the entry is locked and checked again, once.
 	 */
 	if (xzp == zp && ldzp == dzp) {
 		ret = ZFS_FIXP_OK;
@@ -2624,7 +2632,19 @@ zfs_fix_parent_to(znode_t *zp, znode_t *dzp, uint64_t dir, char *name)
 		ret = ZFS_FIXP_LATER;
 		tx = dmu_tx_create(zfsvfs->z_os);
 		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
-		if (dmu_tx_assign(tx, DMU_TX_WAIT) == 0) {
+		zfs_sa_upgrade_txholds(tx, zp);
+		error = dmu_tx_assign(tx,
+		    (waited ? DMU_TX_NOTHROTTLE : 0) | DMU_TX_NOWAIT);
+		if (error == ERESTART && !waited) {
+			zfs_dirent_unlock(dl);
+			VN_RELE(ZTOV(xzp));
+			waited = B_TRUE;
+			dmu_tx_wait(tx);
+			dmu_tx_abort(tx);
+			ret = ZFS_FIXP_NOT;
+			goto top;
+		}
+		if (error == 0) {
 			mutex_enter(&zp->z_lock);
 			if (sa_lookup(zp->z_sa_hdl, SA_ZPL_PARENT(zfsvfs),
 			    &parent, sizeof (parent)) == 0 &&
@@ -2913,7 +2933,13 @@ zfs_lost_name(struct vnode *vp, struct vnode *dvp, char *name)
 	 * file, also as on APFS.
 	 */
 	if (last && !VTOZ(vp)->z_unlinked) {
-		/* The hint is still needed if the parent was not put right */
+		/*
+		 * The hint is still needed if the parent was not put
+		 * right.  zfs_repair_parent() removes the hint at the
+		 * next lookup of the name, while this znode is loaded.
+		 */
+		if (later)
+			VTOZ(vp)->z_linkdirs_kept = B_TRUE;
 		if (!later) {
 			linkdir_op_t op = { LD_CLEAR, 0 };
 
