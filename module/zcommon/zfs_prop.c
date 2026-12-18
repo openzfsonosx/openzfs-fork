@@ -395,6 +395,12 @@ zfs_prop_init(void)
 		{ NULL }
 	};
 
+	static const zprop_index_t zvol_hwtype_table[] = {
+		{ "default",	ZFS_ZVOL_HWTYPE_DEFAULT },
+		{ "sas",	ZFS_ZVOL_HWTYPE_SAS },
+		{ NULL }
+	};
+
 	struct zfs_mod_supported_features *sfeatures =
 	    zfs_mod_list_supported(ZFS_SYSFS_DATASET_PROPERTIES);
 
@@ -674,6 +680,10 @@ zfs_prop_init(void)
 	    PROP_INHERIT, ZFS_TYPE_FILESYSTEM,
 	    "off | fseventsd | index | dirs | neverindex | on",
 	    "COM.APPLE.DISABLE.SPOTLIGHT", disable_spotlight_table, sfeatures);
+	zprop_register_index(ZFS_PROP_ZVOL_HWTYPE, "com.apple.zvol.hwtype",
+	    ZFS_ZVOL_HWTYPE_DEFAULT, PROP_INHERIT,
+	    ZFS_TYPE_FILESYSTEM | ZFS_TYPE_VOLUME, "default | sas",
+	    "COM.APPLE.ZVOL.HWTYPE", zvol_hwtype_table, sfeatures);
 	/* __APPLE__ */
 
 	/* readonly number properties */

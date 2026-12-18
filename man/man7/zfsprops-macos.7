@@ -28,7 +28,7 @@
 .\" Copyright 2019 Joyent, Inc.
 .\" Copyright (c) 2019, Kjeld Schouten-Lebbing
 .\"
-.Dd December 6, 2026
+.Dd December 18, 2026
 .Dt ZFSPROPS-MACOS 7
 .Os
 .
@@ -108,6 +108,47 @@ Due to the cost of creating a /dev/disk entry, the default value is set to
 as to only create an entry for the pool's root dataset.
 For lower datasets, set to
 .Sy on .
+.It Sy com.apple.zvol.hwtype Ns = Ns Sy default Ns | Ns Sy sas
+How the device of a volume is described to macOS.
+With
+.Sy default
+it is a virtual device, which
+.Xr diskutil 8
+reports with the protocol
+.Qq Disk Image .
+With
+.Sy sas
+it is described as an external SAS disk.
+Time Machine treats a virtual device as a disk image, and the beta of
+macOS 27.4 refuses a volume on one as a backup destination;
+.Sy sas
+makes a volume acceptable to it.
+Other software can then no longer tell the volume from a physical external
+disk.
+That includes the kernel, which takes precautions for file systems on a
+virtual device, among them not using its reserve of I/O buffers for them and
+reclaiming their vnodes from a separate thread when memory is short; with
+.Sy sas
+these do not apply to a file system on the volume.
+Use
+.Sy sas
+only where it is needed.
+The property is inherited, so it can be set on a file system for the volumes
+below it; on a file system itself it has no effect.
+The description is given to macOS when the device of the volume is created.
+A change of the property makes the device again at once if nothing has the
+volume open; the disk then disappears and reappears, perhaps under another
+device name.
+If the volume is in use, for example because a file system on it is mounted,
+the device is left alone and the change applies when the device is next
+created: after the pool is next imported, or after
+.Sy volmode
+is set to
+.Sy none
+and back.
+Other platforms ignore the property.
+The default value is
+.Sy default .
 .It Xo
 .Sy com.apple.disable.spotlight Ns = Ns Sy off Ns | Ns Sy fseventsd Ns | Ns
 .Sy index Ns | Ns Sy dirs Ns | Ns Sy neverindex Ns | Ns Sy on

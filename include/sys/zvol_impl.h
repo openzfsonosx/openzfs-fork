@@ -125,6 +125,9 @@ void zv_request_task_free(zv_request_task_t *task);
 void zvol_os_free(zvol_state_t *zv);
 int zvol_os_rename_minor(zvol_state_t *zv, const char *newname);
 int zvol_os_create_minor(const char *name);
+#ifdef __APPLE__
+boolean_t zvol_os_hwtype_stale(const char *name, uint64_t hwtype);
+#endif
 int zvol_os_update_volsize(zvol_state_t *zv, uint64_t volsize);
 boolean_t zvol_os_is_zvol(const char *path);
 void zvol_os_remove_minor(zvol_state_t *zv);

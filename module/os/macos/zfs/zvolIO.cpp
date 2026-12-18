@@ -104,6 +104,8 @@ org_openzfsonosx_zfs_zvol_device::attach(IOService *provider)
 	OSString *dataString = 0;
 	OSNumber *dataNumber = 0;
 	char product_name[MAXPATHLEN + 1];
+	const char *ictype = kIOPropertyPhysicalInterconnectTypeVirtual;
+	const char *icloc = kIOPropertyInterconnectFileKey;
 
 	if (!provider) {
 		dprintf("ZVOL attach missing provider\n");
@@ -118,6 +120,13 @@ org_openzfsonosx_zfs_zvol_device::attach(IOService *provider)
 	 * particular, "Virtual Device", and type "File"
 	 * (or is Internal better?)
 	 *
+	 * With com.apple.zvol.hwtype=sas the ZVOL is described as an
+	 * external SAS disk instead. Time Machine treats a device with
+	 * interconnect type "Virtual Interface" as a disk image, and
+	 * macOS 27.4 beta refuses it as a backup destination (error 57).
+	 * The kernel reads the type too (DKIOCISVIRTUAL, MNTK_VIRTUALDEV),
+	 * which is why sas is not the default.
+	 *
 	 * Finally "Generic" type.
 	 *
 	 * These properties are defined in *protocol* characteristics
@@ -130,8 +139,13 @@ org_openzfsonosx_zfs_zvol_device::attach(IOService *provider)
 		return (true);
 	}
 
-	propSymbol = OSSymbol::withCString(
-	    kIOPropertyPhysicalInterconnectTypeVirtual);
+	if (zv != NULL && zv->zv_zso != NULL &&
+	    zv->zv_zso->zvo_hwtype == ZFS_ZVOL_HWTYPE_SAS) {
+		ictype = kIOPropertyPhysicalInterconnectTypeSerialAttachedSCSI;
+		icloc = kIOPropertyExternalKey;
+	}
+
+	propSymbol = OSSymbol::withCString(ictype);
 
 	if (!propSymbol) {
 		IOLog("could not create interconnect type string\n");
@@ -143,7 +157,7 @@ org_openzfsonosx_zfs_zvol_device::attach(IOService *provider)
 	propSymbol->release();
 	propSymbol = 0;
 
-	propSymbol = OSSymbol::withCString(kIOPropertyInterconnectFileKey);
+	propSymbol = OSSymbol::withCString(icloc);
 	if (!propSymbol) {
 		IOLog("could not create interconnect location string\n");
 		return (true);

@@ -2980,6 +2980,7 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 		break;
 	case ZFS_PROP_SNAPDEV:
 	case ZFS_PROP_VOLMODE:
+	case ZFS_PROP_ZVOL_HWTYPE:	/* macOS; a plain set elsewhere */
 		err = zvol_set_common(dsname, prop, source, intval);
 		break;
 	case ZFS_PROP_READONLY:
