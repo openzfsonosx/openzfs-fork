@@ -203,6 +203,7 @@ typedef enum {
 	ZFS_PROP_OWNERUID,		/* macOS: owner of new files */
 	ZFS_PROP_OWNERGID,		/* macOS: group of new files */
 	ZFS_PROP_DISABLE_SPOTLIGHT,	/* macOS: block Spotlight, fseventsd */
+	ZFS_PROP_ZVOL_HWTYPE,		/* macOS: how IOKit describes a zvol */
 	ZFS_NUM_PROPS
 } zfs_prop_t;
 
@@ -725,6 +726,15 @@ typedef enum zfs_spotlight_mode {
 	ZFS_DISABLE_SPOTLIGHT_ON = 4,
 	ZFS_DISABLE_SPOTLIGHT_NEVERINDEX = 5
 } zfs_spotlight_mode_t;
+
+/*
+ * Values of com.apple.zvol.hwtype. They are stored on disk: never
+ * renumber them.
+ */
+typedef enum zfs_zvol_hwtype {
+	ZFS_ZVOL_HWTYPE_DEFAULT = 0,
+	ZFS_ZVOL_HWTYPE_SAS = 1
+} zfs_zvol_hwtype_t;
 
 #define	DEFAULT_PBKDF2_ITERATIONS 350000
 #define	MIN_PBKDF2_ITERATIONS 100000

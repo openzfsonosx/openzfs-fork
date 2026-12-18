@@ -674,6 +674,7 @@ zvol_os_alloc(dev_t dev, const char *name)
 	zvol_state_t *zv;
 	struct zvol_state_os *zso;
 	uint64_t volmode;
+	uint64_t hwtype;
 
 	if (dsl_prop_get_integer(name, "volmode", &volmode, NULL) != 0)
 		return (NULL);
@@ -687,6 +688,17 @@ zvol_os_alloc(dev_t dev, const char *name)
 	zv = kmem_zalloc(sizeof (zvol_state_t), KM_SLEEP);
 	zso = kmem_zalloc(sizeof (struct zvol_state_os), KM_SLEEP);
 	zv->zv_zso = zso;
+
+	/*
+	 * How IOKit is to describe the zvol. The value is read here, when
+	 * the device is created. For a later change of the property see
+	 * zvol_os_hwtype_stale().
+	 */
+	if (dsl_prop_get_integer(name,
+	    zfs_prop_to_name(ZFS_PROP_ZVOL_HWTYPE), &hwtype, NULL) != 0)
+		hwtype = ZFS_ZVOL_HWTYPE_DEFAULT;
+	zso->zvo_hwtype = hwtype;
+	zso->zvo_created = gethrtime();
 
 	list_link_init(&zv->zv_next);
 	mutex_init(&zv->zv_state_lock, NULL, MUTEX_DEFAULT, NULL);
@@ -733,6 +745,47 @@ zvol_os_free(zvol_state_t *zv)
 void
 zvol_wait_close(zvol_state_t *zv)
 {
+}
+
+/*
+ * com.apple.zvol.hwtype of the zvol `name` is now `hwtype`. Return B_TRUE
+ * when the device was created with another value and can be made again,
+ * which is when nobody has it open: making it again takes the disk away
+ * from whoever uses it.
+ *
+ * "zfs create -o com.apple.zvol.hwtype=sas -V" creates the device first
+ * and sets the property afterwards, and diskarbitrationd opens each new
+ * disk for a moment to probe it. So a device that is only a few seconds
+ * old is given a little time to be closed again.
+ */
+#define	ZVOL_HWTYPE_NEW_NS	SEC2NSEC(5)
+
+boolean_t
+zvol_os_hwtype_stale(const char *name, uint64_t hwtype)
+{
+	uint64_t hash = zvol_name_hash(name);
+	zvol_state_t *zv;
+	boolean_t differs, open, isnew;
+
+	for (;;) {
+		zv = zvol_find_by_name_hash(name, hash, RW_NONE);
+		if (zv == NULL)
+			return (B_FALSE);
+		ASSERT(MUTEX_HELD(&zv->zv_state_lock));
+		differs = (zv->zv_zso->zvo_hwtype != hwtype);
+		open = (zv->zv_open_count != 0);
+		isnew = (gethrtime() - zv->zv_zso->zvo_created <
+		    ZVOL_HWTYPE_NEW_NS);
+		mutex_exit(&zv->zv_state_lock);
+
+		if (!differs)
+			return (B_FALSE);
+		if (!open)
+			return (B_TRUE);
+		if (!isnew)
+			return (B_FALSE);
+		delay(hz / 10);
+	}
 }
 
 /*
