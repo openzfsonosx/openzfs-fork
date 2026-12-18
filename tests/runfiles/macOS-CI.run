@@ -210,6 +210,10 @@ tests = ['macos_spotlight_001_pos', 'macos_spotlight_002_pos',
     'macos_spotlight_010_pos']
 tags = ['functional', 'macos_spotlight']
 
+[tests/functional/macos_zvol]
+tests = ['macos_zvol_hwtype_001_pos']
+tags = ['functional', 'macos_zvol']
+
 # Lets Spotlight in on purpose.  Not tagged 'functional', so a default run
 # leaves it out; select it with -T macos_spotlight_free.
 [tests/functional/macos_spotlight:spotlight_free]
