@@ -419,18 +419,61 @@ org_openzfsonosx_zfs_zvol_device::onlineDevice(void)
 int
 org_openzfsonosx_zfs_zvol_device::refreshDevice(void)
 {
-	IOService *client;
+	IOService *driver;
+	IOMedia *media = NULL;
+	OSIterator *iter;
+	OSObject *obj;
+	const char *hint;
+	char hintbuf[64];
+	uint64_t size;
 
-	if ((client = this->getClient()) == NULL) {
+	if ((driver = this->getClient()) == NULL) {
 		return (ENOENT);
 	}
 
-	/* Ask IOBlockStorageDevice to reset the media params */
-	if (client->message(kIOMessageMediaParametersHaveChanged,
-	    this) != kIOReturnSuccess) {
+	/* The whole-disk IOMedia is the client of IOBlockStorageDriver. */
+	if ((iter = driver->getClientIterator()) == NULL) {
+		return (ENOENT);
+	}
+	while ((obj = iter->getNextObject()) != NULL) {
+		if ((media = OSDynamicCast(IOMedia, obj)) != NULL) {
+			media->retain();
+			break;
+		}
+	}
+	iter->release();
+	if (media == NULL) {
+		return (ENOENT);
+	}
+
+	/*
+	 * IOBlockStorageDriver does this when it is sent the message
+	 * kIOMessageMediaParametersHaveChanged, but it calls IOMedia::init()
+	 * while holding its own arbitration lock, and IOMedia::init() takes
+	 * the arbitration lock of the IOMedia and may terminate the partition
+	 * scheme. An open or a close of the disk takes the arbitration lock
+	 * of the IOMedia first and the lock of IOBlockStorageDriver second.
+	 * When an open or a close runs at the same time as the message,
+	 * IOKit finds the two orders and panics ("Unrecoverable deadlock").
+	 * So call IOMedia::init() here, holding no arbitration lock, with
+	 * the new size and with every other parameter as the IOMedia has it.
+	 * IOBlockStorageDriver keeps its own copy of the block count, which
+	 * stays as it was; the driver uses the copy only to make the IOMedia
+	 * and to limit getProvisionStatus(), which a zvol does not support.
+	 */
+	size = (zv->zv_volsize / (ZVOL_BSIZE)) * (ZVOL_BSIZE);
+	hint = media->getContentHint();
+	strlcpy(hintbuf, hint != NULL ? hint : "", sizeof (hintbuf));
+
+	if (media->init(media->getBase(), size,
+	    media->getPreferredBlockSize(), media->getAttributes(),
+	    media->isWhole(), media->isWritable(), hintbuf) == false) {
 		dprintf("%s failed\n", __func__);
+		media->release();
 		return (ENXIO);
 	}
+	media->messageClients(kIOMessageServicePropertyChange);
+	media->release();
 
 	return (0);
 }

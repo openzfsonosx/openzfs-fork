@@ -563,10 +563,26 @@ out:
 	return (error);
 }
 
+static kmutex_t zvol_os_resize_lock;
+
 int
 zvol_os_update_volsize(zvol_state_t *zv, uint64_t volsize)
 {
 	zv->zv_volsize = volsize;
+
+	/*
+	 * Give the new size to the IOMedia object, so that IOKit and the
+	 * BSD device report it. Without this the device keeps the size it
+	 * had when it was created, until the pool is next imported. A zvol
+	 * without a device (volmode=none) has no IOMedia. A failure here is
+	 * not returned: the property is already set.
+	 */
+	if (zv->zv_zso->zvo_iokitdev != NULL) {
+		/* Two changes of size must not update one IOMedia at once. */
+		mutex_enter(&zvol_os_resize_lock);
+		(void) zvolSetVolsize(zv);
+		mutex_exit(&zvol_os_resize_lock);
+	}
 	return (0);
 }
 
@@ -1286,13 +1302,19 @@ zvol_os_ioctl(dev_t dev, unsigned long cmd, caddr_t data, int isblk,
 int
 zvol_init(void)
 {
-	return (zvol_init_impl());
+	int error;
+
+	mutex_init(&zvol_os_resize_lock, NULL, MUTEX_DEFAULT, NULL);
+	if ((error = zvol_init_impl()) != 0)
+		mutex_destroy(&zvol_os_resize_lock);
+	return (error);
 }
 
 void
 zvol_fini(void)
 {
 	zvol_fini_impl();
+	mutex_destroy(&zvol_os_resize_lock);
 }
 
 
