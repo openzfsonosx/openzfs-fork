@@ -1939,6 +1939,9 @@ nobase_dist_datadir_zfs_tests_tests_SCRIPTS += \
 	functional/macos_spotlight/macos_spotlight_009_pos.ksh \
 	functional/macos_spotlight/macos_spotlight_010_pos.ksh \
 	functional/macos_spotlight/setup.ksh \
+	functional/macos_zvol/cleanup.ksh \
+	functional/macos_zvol/macos_zvol_hwtype_001_pos.ksh \
+	functional/macos_zvol/setup.ksh \
 	functional/migration/cleanup.ksh \
 	functional/migration/migration_001_pos.ksh \
 	functional/migration/migration_002_pos.ksh \

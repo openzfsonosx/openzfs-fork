@@ -26,6 +26,8 @@ struct zvol_state_os {
 	zvol_iokit_t *zvo_iokitdev;	/* IOKit device */
 	uint64_t	zvo_openflags;	/* Remember flags used at open */
 	char 	zvo_bsdname[MAXPATHLEN]; /* /dev/diskX */
+	uint64_t	zvo_hwtype;	/* com.apple.zvol.hwtype at creation */
+	hrtime_t	zvo_created;	/* when the device was created */
 };
 
 extern int zvol_os_ioctl(dev_t, unsigned long, caddr_t,

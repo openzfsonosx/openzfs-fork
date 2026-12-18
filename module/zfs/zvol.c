@@ -113,6 +113,7 @@ typedef enum {
 	ZVOL_ASYNC_RENAME_MINORS,
 	ZVOL_ASYNC_SET_SNAPDEV,
 	ZVOL_ASYNC_SET_VOLMODE,
+	ZVOL_ASYNC_SET_HWTYPE,
 	ZVOL_ASYNC_MAX
 } zvol_async_op_t;
 
@@ -1623,6 +1624,7 @@ zvol_task_report_status(zvol_task_t *task)
 		"rename",
 		"set snapdev",
 		"set volmode",
+		"set hwtype",
 		"unknown",
 	};
 
@@ -2099,6 +2101,35 @@ zvol_set_volmode_impl(zvol_task_t *task)
 	spl_fstrans_unmark(cookie);
 }
 
+#ifdef __APPLE__
+/*
+ * macOS: com.apple.zvol.hwtype was set or inherited. The IOKit device of a
+ * zvol is described when it is created, so make the device again, but only
+ * when zvol_os_hwtype_stale() says that nobody has it open. Otherwise the
+ * device stays as it is until it is next created.
+ */
+static void
+zvol_set_hwtype_impl(zvol_task_t *task)
+{
+	const char *name = task->zt_name1;
+	fstrans_cookie_t cookie;
+	int error;
+
+	if (strchr(name, '@') != NULL)
+		return;
+
+	if (!zvol_os_hwtype_stale(name, task->zt_value))
+		return;
+
+	cookie = spl_fstrans_mark();
+	error = zvol_remove_minor_impl(name);
+	if (error == 0)
+		error = zvol_os_create_minor(name);
+	zvol_task_update_status(task, 1, error == 0, error);
+	spl_fstrans_unmark(cookie);
+}
+#endif
+
 /*
  * The worker thread function performed asynchronously.
  */
@@ -2123,6 +2154,11 @@ zvol_task_cb(void *arg)
 	case ZVOL_ASYNC_SET_VOLMODE:
 		zvol_set_volmode_impl(task);
 		break;
+#ifdef __APPLE__
+	case ZVOL_ASYNC_SET_HWTYPE:
+		zvol_set_hwtype_impl(task);
+		break;
+#endif
 	default:
 		VERIFY(0);
 		break;
@@ -2184,6 +2220,10 @@ zvol_set_common_sync_cb(dsl_pool_t *dp, dsl_dataset_t *ds, void *arg)
 		task->zt_op = ZVOL_ASYNC_SET_VOLMODE;
 	} else if (zsda->zsda_prop == ZFS_PROP_SNAPDEV) {
 		task->zt_op = ZVOL_ASYNC_SET_SNAPDEV;
+#ifdef __APPLE__
+	} else if (zsda->zsda_prop == ZFS_PROP_ZVOL_HWTYPE) {
+		task->zt_op = ZVOL_ASYNC_SET_HWTYPE;
+#endif
 	} else {
 		kmem_free(task, sizeof (zvol_task_t));
 		return (0);
