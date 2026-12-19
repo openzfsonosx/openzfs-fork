@@ -845,6 +845,31 @@ out:
 
 uint64_t null_xattr = 0;
 
+/*
+ * Release a znode while the intent log is replayed.
+ *
+ * If the file or directory has just lost its last link, its object must be
+ * freed before the replay goes on: a later record of the same log can create
+ * an object with the same number.  zil_replay_log_record() retries such a
+ * create after waiting for a txg, and the retry succeeds only if the object
+ * has been freed (zfs_rmnode(), from zfs_vnop_reclaim()) by then.  Otherwise
+ * the create fails with ENOSPC or EEXIST and the rest of the log is lost.
+ *
+ * In normal operation the kernel marks a removed vnode so that
+ * VNOP_INACTIVE is called on the last vnode_put(), and zfs_inactive()
+ * recycles it.  In replay nothing does that: the vnode has only the iocount
+ * from zfs_zget(), VNOP_INACTIVE is not called, and the vnode would stay in
+ * the cache with its object allocated.  So mark it here; it is reclaimed
+ * when the iocount is dropped.
+ */
+static void
+zfs_replay_zrele(znode_t *zp)
+{
+	if (zp->z_unlinked && ZTOV(zp) != NULL)
+		(void) vnode_recycle(ZTOV(zp));
+	zrele(zp);
+}
+
 int
 zfs_remove(znode_t *dzp, char *name, cred_t *cr, int flags)
 {
@@ -1079,13 +1104,20 @@ out:
 
 	zfs_dirent_unlock(dl);
 
-	if (delete_now)
-		zrele(zp);
-	else
-		zfs_zrele_async(zp);
+	if (zfsvfs->z_replay) {
+		/* No tx is open here. */
+		zfs_replay_zrele(zp);
+		if (xzp)
+			zfs_replay_zrele(xzp);
+	} else {
+		if (delete_now)
+			zrele(zp);
+		else
+			zfs_zrele_async(zp);
 
-	if (xzp)
-		zfs_zrele_async(xzp);
+		if (xzp)
+			zfs_zrele_async(xzp);
+	}
 
 	if (!error && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
 		error = zil_commit(zilog, 0);
@@ -1451,7 +1483,10 @@ top:
 out:
 	zfs_dirent_unlock(dl);
 
-	zrele(zp);
+	if (zfsvfs->z_replay)
+		zfs_replay_zrele(zp);
+	else
+		zrele(zp);
 
 	if (!error && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
 		error = zil_commit(zilog, 0);
@@ -3678,7 +3713,10 @@ out:
 
 	zrele(szp);
 	if (tzp) {
-		zrele(tzp);
+		if (zfsvfs->z_replay)
+			zfs_replay_zrele(tzp);
+		else
+			zrele(tzp);
 	}
 
 	if (!error && zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS)
