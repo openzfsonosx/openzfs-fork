@@ -699,8 +699,14 @@ zfs_mknode(znode_t *dzp, vattr_t *vap, dmu_tx_t *tx, cred_t *cr,
 	int err = 0;
 	znode_hold_t	*zh;
 
-	ASSERT(vap && (vap->va_mask & (ATTR_TYPE|ATTR_MODE)) ==
-	    (ATTR_TYPE|ATTR_MODE));
+	/*
+	 * va_type is used below whether or not ATTR_TYPE is in the mask:
+	 * zfs_replay_create() and the other replay functions set va_type
+	 * from the logged mode (zfs_init_vattr()) and pass a mask of
+	 * ATTR_MODE | ATTR_UID | ATTR_GID, as they do on every platform.
+	 */
+	ASSERT(vap && (vap->va_mask & ATTR_MODE) == ATTR_MODE);
+	ASSERT3U(vap->va_type, !=, VNON);
 
 	if (zfsvfs->z_replay) {
 		obj = vap->va_nodeid;
