@@ -3313,23 +3313,29 @@ zfs_vfs_vget(struct mount *mp, ino64_t ino, vnode_t **vpp,
 		    ((ino >= zfsvfs->z_ctldir_startid) &&
 		    (ino <= ZFSCTL_INO_SNAPDIRS))) {
 			znode_t *zp;
+			struct vnode *vp = NULL;
+			uint32_t vid = 0;
 
+			/*
+			 * The znode can be freed, and its vnode reused,
+			 * as soon as the lock is dropped: take the vnode
+			 * and its id under the lock, and afterwards use
+			 * only these.
+			 */
 			mutex_enter(&zfsvfs->z_znodes_lock);
 			for (zp = list_head(&zfsvfs->z_all_znodes); zp;
 			    zp = list_next(&zfsvfs->z_all_znodes, zp)) {
 				if (zp->z_id == ino)
 					break;
 			}
+			if (zp != NULL && (vp = ZTOV(zp)) != NULL)
+				vid = vnode_vid(vp);
 			mutex_exit(&zfsvfs->z_znodes_lock);
 
-			dprintf(".zfs/%llu returned\n", zp ? zp->z_id : 0);
-
 			error = ENOENT;
-			if (zp != NULL) {
-				if (VN_HOLD(ZTOV(zp)) == 0) {
-					*vpp = ZTOV(zp);
-					error = 0;
-				}
+			if (vp != NULL && vnode_getwithvid(vp, vid) == 0) {
+				*vpp = vp;
+				error = 0;
 			}
 
 			zfs_exit(zfsvfs, FTAG);
