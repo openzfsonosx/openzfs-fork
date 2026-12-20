@@ -1939,7 +1939,14 @@ send_reader_thread(void *arg)
 				    NULL, NULL);
 				if (err != 0)
 					break;
-				ASSERT(!BP_IS_HOLE(&bp));
+				/*
+				 * The block can still be a hole here:
+				 * for an object with one block whose size
+				 * is not a power of two, dnode_next_offset()
+				 * does not look at the block pointer.
+				 * enqueue_range() makes a HOLE record of
+				 * a hole.
+				 */
 				enqueue_range(srta, outq, dn, blkid, 1, &bp,
 				    datablksz);
 			}
