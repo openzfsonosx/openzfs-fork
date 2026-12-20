@@ -168,16 +168,17 @@ zvol_os_is_zvol(const char *device)
  *        0           : not found. No locks.
  *  ZVOL_LOCK_HELD    : found and zv->zv_state_lock held
  * |ZVOL_LOCK_SPA     : spa_namespace_lock held
- * |ZVOL_LOCK_SUSPEND : zv->zv_state_lock held
+ * |ZVOL_LOCK_SUSPEND : zv->zv_suspend_lock held (reader)
  * call zvol_os_verify_lock_exit() to release
  */
 static int
 zvol_os_verify_and_lock(zvol_state_t *node, boolean_t takesuspend)
 {
 	zvol_state_t *zv;
-	int ret = ZVOL_LOCK_HELD;
+	int ret;
 
 retry:
+	ret = ZVOL_LOCK_HELD;
 	rw_enter(&zvol_state_lock, RW_READER);
 	for (zv = list_head(&zvol_state_list); zv != NULL;
 	    zv = list_next(&zvol_state_list, zv)) {
@@ -185,22 +186,6 @@ retry:
 		/* Until we find the node ... */
 		if (zv != node)
 			continue;
-
-		/* If this is to be first open, deal with spa_namespace */
-		if (zv->zv_open_count == 0 &&
-		    !spa_namespace_held()) {
-			/*
-			 * We need to guarantee that the namespace lock is held
-			 * to avoid spurious failures in zvol_first_open.
-			 */
-			ret |= ZVOL_LOCK_SPA;
-			if (!spa_namespace_tryenter(FTAG)) {
-				rw_exit(&zvol_state_lock);
-				spa_namespace_enter(FTAG);
-				/* Sadly, this will restart for loop */
-				goto retry;
-			}
-		}
 
 		mutex_enter(&zv->zv_state_lock);
 
@@ -213,18 +198,6 @@ retry:
 			ret |= ZVOL_LOCK_SUSPEND;
 			if (!rw_tryenter(&zv->zv_suspend_lock, RW_READER)) {
 				mutex_exit(&zv->zv_state_lock);
-
-				/* If we hold spa_namespace, we can deadlock */
-				if (ret & ZVOL_LOCK_SPA) {
-					rw_exit(&zvol_state_lock);
-					spa_namespace_exit(FTAG);
-					ret &= ~ZVOL_LOCK_SPA;
-					dprintf("%s: spa_namespace loop\n",
-					    __func__);
-					/* Let's not busy loop */
-					delay(hz>>2);
-					goto retry;
-				}
 				rw_enter(&zv->zv_suspend_lock, RW_READER);
 				mutex_enter(&zv->zv_state_lock);
 				/*
@@ -238,6 +211,31 @@ retry:
 				}
 			}
 		}
+
+		/*
+		 * A first open needs the namespace lock for
+		 * zvol_first_open(). The lock order everywhere else is
+		 * zv_state_lock before the namespace lock: zvol_set_volsize()
+		 * keeps zv_state_lock across dmu_objset_own(), for one. So
+		 * the namespace lock is taken after zv_state_lock and is
+		 * only tried, as in zvol_open() on Linux and
+		 * zvol_geom_open() on FreeBSD. If the lock is busy, drop
+		 * everything and start again; its holder may be waiting
+		 * for the zv_state_lock held here.
+		 */
+		if (zv->zv_open_count == 0 && !spa_namespace_held()) {
+			if (!spa_namespace_tryenter(FTAG)) {
+				if (ret & ZVOL_LOCK_SUSPEND)
+					rw_exit(&zv->zv_suspend_lock);
+				mutex_exit(&zv->zv_state_lock);
+				rw_exit(&zvol_state_lock);
+				/* Let's not busy loop */
+				delay(MSEC_TO_TICK(10));
+				goto retry;
+			}
+			ret |= ZVOL_LOCK_SPA;
+		}
+
 		rw_exit(&zvol_state_lock);
 
 		/* Success */
@@ -248,9 +246,6 @@ retry:
 	/* Not found */
 	rw_exit(&zvol_state_lock);
 
-	/* It's possible we grabbed spa, but then didn't re-find zv */
-	if (ret & ZVOL_LOCK_SPA)
-		spa_namespace_exit(FTAG);
 	return (0);
 }
 
