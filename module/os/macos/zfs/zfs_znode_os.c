@@ -1250,6 +1250,12 @@ again:
 	 * bonus buffer.
 	 */
 
+	if (flags & ZGET_FLAG_NOCREATE) {
+		sa_buf_rele(db, NULL);
+		zfs_znode_hold_exit(zfsvfs, zh);
+		return (SET_ERROR(EBUSY));
+	}
+
 	zp = NULL;
 	zp = zfs_znode_alloc(zfsvfs, db, doi.doi_data_block_size,
 	    doi.doi_bonus_type, NULL);
