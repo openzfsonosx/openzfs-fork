@@ -547,6 +547,8 @@ zfsctl_root_lookup(struct vnode *dvp, char *name, struct vnode **vpp,
 	dprintf("%s: '%s' cn_nameiop 0x%x\n", __func__, name,
 	    realpnp != NULL ? realpnp->cn_nameiop : 0);
 
+	*vpp = NULL;
+
 	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
 		return (error);
 	if (strcmp(name, ".") == 0) {
@@ -617,6 +619,16 @@ out:
 			/* Make "sure" mount thread goes first */
 			delay(hz >> 1);
 		}
+	}
+
+	/*
+	 * The caller of a lookup that fails does not look at *vpp, so a
+	 * vnode left there would keep its iocount for ever, and the
+	 * unmount of this file system would wait for that iocount.
+	 */
+	if (error != 0 && *vpp != NULL) {
+		VN_RELE(*vpp);
+		*vpp = NULL;
 	}
 
 	zfs_exit(zfsvfs, FTAG);
