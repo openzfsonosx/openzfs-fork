@@ -1440,7 +1440,12 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 #ifndef __APPLE__
 	error = zfs_zget(zfsvfs, object, &zp);
 #else
-	error = zfs_zget_ext(zfsvfs, object, &zp, ZGET_FLAG_ASYNC);
+	/*
+	 * While an unmount closes the ZIL take only a znode that exists
+	 * (see zfsvfs_teardown()). EBUSY becomes EIO below.
+	 */
+	error = zfs_zget_ext(zfsvfs, object, &zp, ZGET_FLAG_ASYNC |
+	    (zfsvfs->z_zil_closing ? ZGET_FLAG_NOCREATE : 0));
 #endif
 	if (error != 0) {
 		if (error == ENOENT &&
