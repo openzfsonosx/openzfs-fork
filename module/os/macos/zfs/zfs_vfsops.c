@@ -2758,6 +2758,15 @@ zfsvfs_teardown(zfsvfs_t *zfsvfs, boolean_t unmounting)
 	 * threads are blocked as zil_close can call zfs_inactive.
 	 */
 	if (zfsvfs->z_log) {
+		/*
+		 * The vnodes of an unmounting file system have been
+		 * flushed. zil_close() commits the records that are still
+		 * pending, and zfs_get_data() must not make a new znode and
+		 * vnode for one of them: nothing would reclaim it, and
+		 * zfsvfs_free() would find it on z_all_znodes.
+		 */
+		if (unmounting)
+			zfsvfs->z_zil_closing = B_TRUE;
 		zil_close(zfsvfs->z_log);
 		zfsvfs->z_log = NULL;
 	}

@@ -49,6 +49,7 @@ extern "C" {
 
 #define	ZGET_FLAG_UNLINKED	(1<<0) /* Also lookup unlinked */
 #define	ZGET_FLAG_ASYNC		(1<<3) /* taskq the vnode_create call */
+#define	ZGET_FLAG_NOCREATE	(1<<4) /* EBUSY if there is no znode */
 
 extern int zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num,
 	struct znode **zpp,	int flags);
