@@ -927,8 +927,22 @@ zfs_replay_truncate(void *arg1, void *arg2, boolean_t byteswap)
 	if (byteswap)
 		byteswap_uint64_array(lr, sizeof (*lr));
 
-	if ((error = zfs_zget(zfsvfs, lr->lr_foid, &zp)) != 0)
+	if ((error = zfs_zget(zfsvfs, lr->lr_foid, &zp)) != 0) {
+		/*
+		 * As for writes, a truncate can be logged out of order, so
+		 * the file may have been removed by an earlier record. For
+		 * one, the removal of a file drops its own pending records
+		 * (zil_remove_async()) but not those of the files in its
+		 * xattr directory. zil_replay_log_record() skips the
+		 * record if the object has been freed; we get here when
+		 * the file is unlinked and its object is not freed yet,
+		 * and zfs_zget() returns ENOENT for it. Drop the truncate
+		 * and return success.
+		 */
+		if (error == ENOENT)
+			error = 0;
 		return (error);
+	}
 
 	fl.l_type = F_WRLCK;
 	fl.l_whence = SEEK_SET;
