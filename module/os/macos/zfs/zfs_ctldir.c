@@ -64,7 +64,9 @@
 #include <sys/stat.h>
 #include <sys/dmu.h>
 #include <sys/dmu_objset.h>
+#include <sys/dsl_dataset.h>
 #include <sys/dsl_destroy.h>
+#include <sys/dsl_pool.h>
 #include <sys/dsl_deleg.h>
 #include <sys/zpl.h>
 #include <sys/mntent.h>
@@ -1032,6 +1034,39 @@ zfsctl_vnop_readdir(struct vnop_readdir_args *ap)
 	return (EINVAL);
 }
 
+/*
+ * Read a snapshot's creation time straight from its bonus buffer, as the
+ * Linux control directory does: dsl_dataset_hold_obj() would instantiate
+ * and tear down the whole in-core dataset on every call, and a directory
+ * listing asks for every entry.
+ */
+static int
+zfsctl_snapshot_creation(zfsvfs_t *zfsvfs, uint64_t objsetid,
+    uint64_t *creationp)
+{
+	dsl_pool_t *dp = dmu_objset_pool(zfsvfs->z_os);
+	dmu_object_info_t doi;
+	dsl_dataset_phys_t *phys;
+	dmu_buf_t *dbuf;
+	int error;
+
+	dsl_pool_config_enter(dp, FTAG);
+	error = dmu_bonus_hold(dp->dp_meta_objset, objsetid, FTAG, &dbuf);
+	if (error == 0) {
+		dmu_object_info_from_db(dbuf, &doi);
+		if (doi.doi_bonus_type != DMU_OT_DSL_DATASET) {
+			error = SET_ERROR(ENOENT);
+		} else {
+			phys = dbuf->db_data;
+			*creationp = phys->ds_creation_time;
+		}
+		dmu_buf_rele(dbuf, FTAG);
+	}
+	dsl_pool_config_exit(dp, FTAG);
+
+	return (error);
+}
+
 int
 zfsctl_vnop_getattr(struct vnop_getattr_args *ap)
 #if 0
@@ -1099,6 +1134,20 @@ zfsctl_vnop_getattr(struct vnop_getattr_args *ap)
 	inode_timespec_t cmtime = { 0 };
 	if (snapdir)
 		cmtime = dmu_objset_snap_cmtime(zfsvfs->z_os);
+
+	/*
+	 * An entry of ".zfs/snapshot" has its snapshot's creation time for
+	 * every time, as on Linux, so that a listing by date (the date
+	 * columns of Finder) puts the snapshots in order of age.
+	 */
+	if (zp->z_id <= ZFSCTL_INO_SNAPDIRS) {
+		uint64_t creation = 0;
+
+		if (zfsctl_snapshot_creation(zfsvfs,
+		    ZFSCTL_INO_SHARES - zp->z_id, &creation) == 0 &&
+		    creation != 0)
+			timez[0] = creation;
+	}
 
 	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
 		ZFS_TIME_DECODE(&vap->va_create_time, timez);
