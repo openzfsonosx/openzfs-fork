@@ -601,6 +601,17 @@ zfsctl_root_lookup(struct vnode *dvp, char *name, struct vnode **vpp,
 				if (vnode_isinuse(*vpp, 1))
 					goto out;
 
+				/*
+				 * While this file system is being unmounted a
+				 * snapshot cannot be mounted below it: the
+				 * mount waits for the unmount, and the unmount
+				 * waits for the vnodes held by this lookup.
+				 * Waiting for the mount here would only delay
+				 * the unmount, by seconds for every entry.
+				 */
+				if (vfs_isunmount(zfsvfs->z_vfs))
+					goto out;
+
 				error = zfsctl_snapshot_mount(*vpp, 0);
 
 			}
