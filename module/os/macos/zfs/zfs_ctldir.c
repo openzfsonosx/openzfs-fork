@@ -115,7 +115,8 @@ static list_t zfsctl_unmount_list;
 struct zfsctl_unmount_delay {
 	char		*se_name;	/* full snapshot name */
 	spa_t		*se_spa;	/* pool spa */
-	struct vnode *se_vnode;
+	struct vnode *se_vnode;	/* entry in .zfs/snapshot, not held */
+	uint32_t	se_vid;		/* its vnode id when stored */
 	time_t		se_time;
 	list_node_t	se_nodelink;
 };
@@ -1388,6 +1389,7 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 {
 	zfsctl_mounts_waiting_t *zcm;
 	struct vnode *root_vnode = NULL;
+	uint32_t root_vid = 0;
 
 	dprintf("%s: %s looking for snapshot '%s'\n", __func__,
 	    mounting ? "mounting" : "unmounting", osname);
@@ -1405,6 +1407,12 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 	if (zcm != NULL) {
 		mutex_enter(&zcm->zcm_lock);
 		root_vnode = zcm->zcm_vnode;
+		/*
+		 * The waiter holds the vnode until it has this lock again,
+		 * so this is the place to read the vnode id.
+		 */
+		if (root_vnode != NULL)
+			root_vid = vnode_vid(root_vnode);
 		cv_signal(&zcm->zcm_cv);
 		mutex_exit(&zcm->zcm_lock);
 		dprintf("%s: mount waiter found and signalled\n", __func__);
@@ -1420,6 +1428,7 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 		zcu->se_name = kmem_strdup(osname);
 		zcu->se_time = gethrestime_sec();
 		zcu->se_vnode = root_vnode;
+		zcu->se_vid = root_vid;
 		list_link_init(&zcu->se_nodelink);
 
 		mutex_enter(&zfsctl_unmount_list_lock);
@@ -1427,6 +1436,9 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 		mutex_exit(&zfsctl_unmount_list_lock);
 
 	} else {
+		struct vnode *vp = NULL;
+		uint32_t vid = 0;
+
 		/* Unmounting */
 		mutex_enter(&zfsctl_unmount_list_lock);
 		for (zcu = list_head(&zfsctl_unmount_list);
@@ -1434,12 +1446,8 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 		    zcu = list_next(&zfsctl_unmount_list, zcu)) {
 			if (strcmp(osname, zcu->se_name) == 0) {
 
-				if (zcu->se_vnode != NULL) {
-					znode_t *zp = VTOZ(zcu->se_vnode);
-					dprintf("unmount: autounmount pause\n");
-					zp->z_snap_mount_time = gethrtime();
-				}
-
+				vp = zcu->se_vnode;
+				vid = zcu->se_vid;
 				list_remove(&zfsctl_unmount_list, zcu);
 				kmem_strfree(zcu->se_name);
 				kmem_free(zcu, sizeof (zfsctl_unmount_delay_t));
@@ -1447,6 +1455,20 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 			}
 		}
 		mutex_exit(&zfsctl_unmount_list_lock);
+
+		/*
+		 * The entry vnode was stored without a hold and can have
+		 * been reclaimed or reused since the mount, so use it only
+		 * if it still has the vnode id it had then.
+		 */
+		if (vp != NULL && vnode_getwithvid(vp, vid) == 0) {
+			znode_t *zp = VTOZ(vp);
+
+			dprintf("unmount: autounmount pause\n");
+			if (zp != NULL)
+				zp->z_snap_mount_time = gethrtime();
+			vnode_put(vp);
+		}
 	}
 }
 
