@@ -1066,6 +1066,16 @@ zfsctl_vnop_getattr(struct vnop_getattr_args *ap)
 	timez[0] = zfsvfs->z_mount_time;
 	timez[1] = 0;
 
+	/*
+	 * The modification and change times of ".zfs/snapshot" are the
+	 * time when the set of snapshots last changed (the property
+	 * snapshots_changed), as on Linux and FreeBSD.
+	 */
+	boolean_t snapdir = (zp->z_id == ZFSCTL_INO_SNAPDIR);
+	inode_timespec_t cmtime = { 0 };
+	if (snapdir)
+		cmtime = dmu_objset_snap_cmtime(zfsvfs->z_os);
+
 	if (VATTR_IS_ACTIVE(vap, va_create_time)) {
 		ZFS_TIME_DECODE(&vap->va_create_time, timez);
 		VATTR_SET_SUPPORTED(vap, va_create_time);
@@ -1075,11 +1085,17 @@ zfsctl_vnop_getattr(struct vnop_getattr_args *ap)
 		VATTR_SET_SUPPORTED(vap, va_access_time);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_modify_time)) {
-		ZFS_TIME_DECODE(&vap->va_modify_time, timez);
+		if (snapdir)
+			vap->va_modify_time = cmtime;
+		else
+			ZFS_TIME_DECODE(&vap->va_modify_time, timez);
 		VATTR_SET_SUPPORTED(vap, va_modify_time);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_change_time)) {
-		ZFS_TIME_DECODE(&vap->va_change_time, timez);
+		if (snapdir)
+			vap->va_change_time = cmtime;
+		else
+			ZFS_TIME_DECODE(&vap->va_change_time, timez);
 		VATTR_SET_SUPPORTED(vap, va_change_time);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_backup_time)) {
