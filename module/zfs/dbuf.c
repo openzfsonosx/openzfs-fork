@@ -1809,8 +1809,10 @@ dbuf_read(dmu_buf_impl_t *db, zio_t *pio, dmu_flags_t flags)
 	 * has requested decrypted data.
 	 */
 	err = dbuf_read_verify_dnode_crypt(db, dn, flags);
-	if (err != 0)
+	if (err != 0) {
+		DB_DNODE_EXIT(db);
 		goto done;
+	}
 
 	prefetch = db->db_level == 0 && db->db_blkid != DMU_BONUS_BLKID &&
 	    (flags & DMU_READ_NO_PREFETCH) == 0;
