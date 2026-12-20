@@ -705,7 +705,7 @@ zfsctl_vnop_lookup(struct vnop_lookup_args *ap)
 	((sizeof (struct dirent) - (NAME_MAX+1)) + (((namelen)+1 + 7) &~ 7)))
 
 static int zfsctl_dir_emit(const char *name, uint64_t id, enum vtype type,
-	struct vnop_readdir_args *ap, uint64_t **next)
+	struct vnop_readdir_args *ap, uint64_t next)
 {
 	ZFS_UIO_INIT_XNU(uio, ap->a_uio);
 	boolean_t extended = (ap->a_flags & VNODE_READDIR_EXTENDED);
@@ -721,19 +721,17 @@ static int zfsctl_dir_emit(const char *name, uint64_t id, enum vtype type,
 	namelen = strlen(name);
 	reclen = DIRENT_RECLEN(namelen, extended);
 
+	/* No room: the caller ends this call; the entry is for the next. */
 	if (reclen > zfs_uio_resid(uio))
-		return (EINVAL);
+		return (ENOSPC);
 
 	buf = kmem_zalloc(reclen, KM_SLEEP);
 
 	if (extended) {
 		eodp = buf;
 
-		/*
-		 * NOTE: d_seekoff is the offset for the *next* entry -
-		 * so poke in the previous struct with this id
-		 */
-		eodp->d_seekoff = zfs_uio_offset(uio) + 1;
+		/* d_seekoff is the offset of the entry after this one. */
+		eodp->d_seekoff = next;
 
 		eodp->d_ino = id;
 		eodp->d_type = type;
@@ -773,7 +771,6 @@ zfsctl_vnop_readdir_root(struct vnop_readdir_args *ap)
 #endif
 {
 	int error = 0;
-	uint64_t *next = NULL;
 	int entries = 0;
 	uint64_t offset;
 	ZFS_UIO_INIT_XNU(uio, ap->a_uio);
@@ -794,17 +791,17 @@ zfsctl_vnop_readdir_root(struct vnop_readdir_args *ap)
 		switch (offset) {
 		case 0: /* "." */
 			error = zfsctl_dir_emit(".", ZFSCTL_INO_ROOT,
-			    DT_DIR, ap, &next);
+			    DT_DIR, ap, offset + 1);
 			break;
 
 		case 1: /* ".." */
 			error = zfsctl_dir_emit("..", 2,
-			    DT_DIR, ap, &next);
+			    DT_DIR, ap, offset + 1);
 			break;
 
 		case 2:
 			error = zfsctl_dir_emit(ZFS_SNAPDIR_NAME,
-			    ZFSCTL_INO_SNAPDIR, DT_DIR, ap, &next);
+			    ZFSCTL_INO_SNAPDIR, DT_DIR, ap, offset + 1);
 			break;
 		}
 
@@ -824,6 +821,10 @@ zfsctl_vnop_readdir_root(struct vnop_readdir_args *ap)
 	}
 
 	zfs_uio_setoffset(uio, offset);
+
+	/* A full buffer ends the call; an error only if nothing fitted. */
+	if (error == ENOSPC)
+		error = (entries > 0) ? 0 : EINVAL;
 
 	/* Finished without error? Set EOF */
 	if (offset >= 3 && error == 0) {
@@ -853,7 +854,6 @@ zfsctl_vnop_readdir_snapdir(struct vnop_readdir_args *ap)
 #endif
 {
 	int error = 0;
-	uint64_t *next = NULL;
 	int entries = 0;
 	uint64_t offset;
 	ZFS_UIO_INIT_XNU(uio, ap->a_uio);
@@ -873,30 +873,37 @@ zfsctl_vnop_readdir_snapdir(struct vnop_readdir_args *ap)
 	offset = zfs_uio_offset(uio);
 
 	while (error == 0) {
+		uint64_t next = offset + 1;
 
 		switch (offset) {
 		case 0: /* "." */
 			error = zfsctl_dir_emit(".", ZFSCTL_INO_SNAPDIR,
-			    DT_DIR, ap, &next);
+			    DT_DIR, ap, next);
 			break;
 
 		case 1: /* ".." */
 			error = zfsctl_dir_emit("..", ZFSCTL_INO_ROOT,
-			    DT_DIR, ap, &next);
+			    DT_DIR, ap, next);
 			break;
 
 		default:
+			/*
+			 * From here the offset is a ZAP cursor, as in
+			 * zfsctl_snapdir_iterate() on Linux. It moves on
+			 * only when the entry has been copied out.
+			 */
+			next = offset;
 			dsl_pool_config_enter(dmu_objset_pool(zfsvfs->z_os),
 			    FTAG);
 			error = dmu_snapshot_list_next(zfsvfs->z_os,
-			    MAXNAMELEN, snapname, &id, &offset, &case_conflict);
+			    MAXNAMELEN, snapname, &id, &next, &case_conflict);
 			dsl_pool_config_exit(dmu_objset_pool(zfsvfs->z_os),
 			    FTAG);
 			if (error)
 				break;
 
 			error = zfsctl_dir_emit(snapname,
-			    ZFSCTL_INO_SHARES - id, DT_DIR, ap, &next);
+			    ZFSCTL_INO_SHARES - id, DT_DIR, ap, next);
 			break;
 		}
 
@@ -906,11 +913,15 @@ zfsctl_vnop_readdir_snapdir(struct vnop_readdir_args *ap)
 		}
 
 		entries++;
-		offset++;
+		offset = next;
 		zfs_uio_setoffset(uio, offset);
 	}
 
 	zfs_uio_setoffset(uio, offset);
+
+	/* A full buffer ends the call; an error only if nothing fitted. */
+	if (error == ENOSPC)
+		error = (entries > 0) ? 0 : EINVAL;
 
 	/* Finished without error? Set EOF */
 	if (error == ENOENT) {
@@ -943,7 +954,6 @@ zfsctl_vnop_readdir_snapdirs(struct vnop_readdir_args *ap)
 #endif
 {
 	int error = 0;
-	uint64_t *next = NULL;
 	int entries = 0;
 	uint64_t offset;
 	ZFS_UIO_INIT_XNU(uio, ap->a_uio);
@@ -965,12 +975,12 @@ zfsctl_vnop_readdir_snapdirs(struct vnop_readdir_args *ap)
 		switch (offset) {
 		case 0: /* "." */
 			error = zfsctl_dir_emit(".", ZFSCTL_INO_SNAPDIR,
-			    DT_DIR, ap, &next);
+			    DT_DIR, ap, offset + 1);
 			break;
 
 		case 1: /* ".." */
 			error = zfsctl_dir_emit("..", ZFSCTL_INO_ROOT,
-			    DT_DIR, ap, &next);
+			    DT_DIR, ap, offset + 1);
 			break;
 
 		default:
@@ -989,6 +999,10 @@ zfsctl_vnop_readdir_snapdirs(struct vnop_readdir_args *ap)
 	}
 
 	zfs_uio_setoffset(uio, offset);
+
+	/* A full buffer ends the call; an error only if nothing fitted. */
+	if (error == ENOSPC)
+		error = (entries > 0) ? 0 : EINVAL;
 
 	/* Finished without error? Set EOF */
 	if (error == ENOENT) {
