@@ -131,11 +131,19 @@ vdev_file_open(vdev_t *vd, uint64_t *psize, uint64_t *max_psize,
 	if (vd->vdev_tsd != NULL) {
 		ASSERT(vd->vdev_reopening);
 		vf = vd->vdev_tsd;
+#ifdef __APPLE__
+		/* macOS closes the file at unmount: then open it again. */
+		if (vf->vf_file == NULL)
+			goto reopen_file;
+#endif
 		goto skip_open;
 	}
 
 	vf = vd->vdev_tsd = kmem_zalloc(sizeof (vdev_file_t), KM_SLEEP);
 
+#ifdef __APPLE__
+reopen_file:
+#endif
 	/*
 	 * We always open the files from the root of the global zone, even if
 	 * we're in a local zone.  If the user has gotten to this point, the
