@@ -3904,10 +3904,8 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 	file_sz = zp->z_size;
 
 	/* ASSERT(zp->z_dbuf_held && zp->z_phys); */
-	/* can't fault passed EOF */
-	if ((off < 0) || (off >= file_sz) ||
-		(len & PAGE_MASK) || (upl_offset & PAGE_MASK)) {
-		dprintf("passed EOF or size error\n");
+	if ((off < 0) || (len & PAGE_MASK) || (upl_offset & PAGE_MASK)) {
+		dprintf("size error\n");
 		zfs_exit(zfsvfs, FTAG);
 		if (!(flags & UPL_NOCOMMIT))
 			ubc_upl_abort_range(upl, upl_offset, len,
@@ -3939,8 +3937,22 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 	dprintf("vaddr %p with upl_off 0x%lx\n", vaddr, upl_offset);
 	vaddr += upl_offset;
 
-	/* Can't read beyond EOF - but we need to zero those extra bytes. */
-	if (off + len > file_sz) {
+	/*
+	 * Can't fault past EOF. The pages are given back marked as errored,
+	 * and the one the fault is waiting for then stays in the vnode's
+	 * object, errored but not absent, until the faulting thread frees
+	 * it. Meanwhile the file may have grown again (we hold no lock
+	 * against truncate), and mappedread() or update_pages() takes any
+	 * page that is not absent as valid. So never give back a page that
+	 * was not filled: zero the range first.
+	 */
+	if (off >= file_sz) {
+		dprintf("passed EOF\n");
+		memset(vaddr, 0, len);
+		len = 0;
+		error = SET_ERROR(EFAULT);
+	} else if (off + len > file_sz) {
+		/* Can't read beyond EOF - but zero those extra bytes. */
 		uint64_t newend = file_sz - off;
 
 		dprintf("ZFS: pagein zeroing offset 0x%llx for 0x%llx bytes.\n",
@@ -3964,6 +3976,8 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 		    (void *)vaddr, DMU_READ_PREFETCH);
 		if (error) {
 			printf("zfs_vnop_pagein: dmu_read err %d\n", error);
+			/* As above: no unfilled page is given back. */
+			memset(vaddr, 0, len);
 			break;
 		}
 		off += readlen;
@@ -3981,15 +3995,14 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 			    (UPL_COMMIT_CLEAR_DIRTY |
 			    UPL_COMMIT_FREE_ON_EMPTY));
 	}
-	ZFS_ACCESSTIME_STAMP(zfsvfs, zp);
+	if (error == 0)
+		ZFS_ACCESSTIME_STAMP(zfsvfs, zp);
 
 	/*
 	 * We can't grab the range lock for the page as reader which would stop
-	 * truncation as this leads to deadlock. So we need to recheck the file
-	 * size.
+	 * truncation as this leads to deadlock. So file_sz may be out of date
+	 * by now, in either direction; see the comment on EOF above.
 	 */
-	if (ap->a_f_offset >= file_sz)
-		error = EFAULT;
 	if (need_unlock)
 		rw_exit(&zp->z_map_lock);
 
