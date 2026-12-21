@@ -3050,7 +3050,8 @@ zfs_vfs_unmount(struct mount *mp, int mntflags, vfs_context_t context)
 
 #ifdef CLOSE_ON_UNMOUNT
 	/* See rant in vdev_file.c */
-	vdev_file_close_all(os);
+	if (os != NULL)
+		vdev_file_close_all(os);
 #endif
 
 	/*
