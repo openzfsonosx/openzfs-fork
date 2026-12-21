@@ -2915,8 +2915,14 @@ zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 	if (fuid_dirtied)
 		zfs_fuid_sync(zfsvfs, tx);
 
-	if (mask != 0)
-		zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap, mask, fuidp);
+	/*
+	 * zfs_setacl() has logged the ACL as a TX_ACL record. The record
+	 * written here has no room for an ACL, and at replay ATTR_ACL
+	 * without an ACL means "remove the ACL".
+	 */
+	if ((mask & ~ATTR_ACL) != 0)
+		zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap,
+		    mask & ~ATTR_ACL, fuidp);
 
 	if ((mask & (ATTR_UID|ATTR_GID|ATTR_MODE)) || cas_bsdflags != NULL)
 		mutex_exit(&zp->z_acl_lock);
