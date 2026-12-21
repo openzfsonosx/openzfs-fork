@@ -95,15 +95,57 @@ vdev_file_close_all_impl(vdev_t *vd)
 		vdev_file_close_all_impl(vd->vdev_child[c]);
 }
 
+/* Is the file of any file vdev below vd open? */
+static boolean_t
+vdev_file_any_open(vdev_t *vd)
+{
+	if (vd->vdev_ops->vdev_op_leaf) {
+		vdev_file_t *vf = vd->vdev_tsd;
+
+		return (vd->vdev_ops == &vdev_file_ops && vf != NULL &&
+		    vf->vf_file != NULL);
+	}
+
+	for (int c = 0; c < vd->vdev_children; c++) {
+		if (vdev_file_any_open(vd->vdev_child[c]))
+			return (B_TRUE);
+	}
+
+	return (B_FALSE);
+}
+
 void
 vdev_file_close_all(objset_t *os)
 {
 	spa_t *spa = dmu_objset_spa(os);
+	boolean_t any;
+
 	if (!vdev_file_close_on_unmount)
 		return;
-	spa_config_enter(spa, SCL_VDEV, FTAG, RW_READER);
+
+	/*
+	 * A pool without an open file vdev has nothing to wait for.
+	 * SCL_STATE keeps vdev_file_close() from freeing vdev_tsd.
+	 */
+	spa_config_enter(spa, SCL_STATE, FTAG, RW_READER);
+	any = vdev_file_any_open(spa->spa_root_vdev);
+	spa_config_exit(spa, SCL_STATE, FTAG);
+	if (!any)
+		return;
+
+	/*
+	 * The I/O functions of vdev_file.c use vf_file without a lock
+	 * of their own: a file closed under them fails the I/O, which
+	 * can suspend the pool. Every zio on a vdev is made and runs
+	 * with one of the SCL_STATE_ALL locks held as reader, which is
+	 * why vdev_close() must hold all of them as writer. Do the same
+	 * here, so that no I/O is under way when the files are closed.
+	 * An I/O that starts afterwards finds vf_file NULL in
+	 * vdev_file_os_io_start() and opens the file again.
+	 */
+	spa_config_enter(spa, SCL_STATE_ALL, FTAG, RW_WRITER);
 	vdev_file_close_all_impl(spa->spa_root_vdev);
-	spa_config_exit(spa, SCL_VDEV, FTAG);
+	spa_config_exit(spa, SCL_STATE_ALL, FTAG);
 }
 
 static mode_t
