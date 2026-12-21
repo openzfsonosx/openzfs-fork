@@ -122,6 +122,34 @@ vdev_file_open_mode(spa_mode_t spa_mode)
 	return (mode | O_LARGEFILE);
 }
 
+typedef struct vdev_file_reopen {
+	vdev_t		*vr_vd;
+	kmutex_t	vr_lock;
+	kcondvar_t	vr_cv;
+	boolean_t	vr_done;
+} vdev_file_reopen_t;
+
+static void
+vdev_file_reopen_task(void *arg)
+{
+	vdev_file_reopen_t *vr = arg;
+	vdev_t *vd = vr->vr_vd;
+	vdev_file_t *vf = vd->vdev_tsd;
+	zfs_file_t *fp = NULL;
+
+	if (vf->vf_file == NULL && zfs_file_open(vd->vdev_path,
+	    vdev_file_open_mode(spa_mode(vd->vdev_spa)), 0, NULL, &fp) == 0) {
+		/* Another reopen may have been first. */
+		if (atomic_cas_ptr(&vf->vf_file, NULL, fp) != NULL)
+			zfs_file_close(fp);
+	}
+
+	mutex_enter(&vr->vr_lock);
+	vr->vr_done = B_TRUE;
+	cv_signal(&vr->vr_cv);
+	mutex_exit(&vr->vr_lock);
+}
+
 int
 vdev_file_os_io_start(zio_t *zio)
 {
@@ -129,17 +157,28 @@ vdev_file_os_io_start(zio_t *zio)
 	vdev_file_t *vf = vd->vdev_tsd;
 
 	if (vf != NULL && vf->vf_file == NULL) {
-		zfs_file_t *fp = NULL;
-		int error;
+		vdev_file_reopen_t vr;
 
-		error = zfs_file_open(vd->vdev_path,
-		    vdev_file_open_mode(spa_mode(vd->vdev_spa)), 0, NULL, &fp);
-
-		if (error == 0) {
-			atomic_cas_ptr(&vf->vf_file, NULL, fp);
-			if (vf->vf_file != fp)
-				zfs_file_close(fp); /* We lost */
-		}
+		/*
+		 * This thread can belong to any process that reads or
+		 * writes the pool, and vnode_open() would check the
+		 * access of that process to the vdev's file: an
+		 * unprivileged or sandboxed one is refused, and the I/O
+		 * fails. The file was opened with sufficient rights at
+		 * import, so open it again from a kernel thread.
+		 */
+		vr.vr_vd = vd;
+		vr.vr_done = B_FALSE;
+		mutex_init(&vr.vr_lock, NULL, MUTEX_DEFAULT, NULL);
+		cv_init(&vr.vr_cv, NULL, CV_DEFAULT, NULL);
+		VERIFY3U(taskq_dispatch(system_taskq, vdev_file_reopen_task,
+		    &vr, TQ_SLEEP), !=, TASKQID_INVALID);
+		mutex_enter(&vr.vr_lock);
+		while (!vr.vr_done)
+			cv_wait(&vr.vr_cv, &vr.vr_lock);
+		mutex_exit(&vr.vr_lock);
+		cv_destroy(&vr.vr_cv);
+		mutex_destroy(&vr.vr_lock);
 
 		if (vf->vf_file == NULL)
 			return (ENXIO);
