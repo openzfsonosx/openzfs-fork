@@ -3316,9 +3316,9 @@ zfs_vnop_setattr_cas(struct vnop_setattr_args *ap, uint32_t *cas_bsdflags)
 	 * A caller can set mode and ACL in one call: setattrlist(2) with
 	 * ATTR_CMN_ACCESSMASK and ATTR_CMN_EXTENDED_SECURITY, as a Time Machine
 	 * restore does for every item. zfs_setattr() keeps the current mode
-	 * when va_acl is active, because of the looked-up mode below, so the
-	 * requested mode would be dropped without an error. Apply the mode
-	 * first, on its own; the ACL is then set against the new mode.
+	 * when va_acl is active, so the requested mode would be dropped
+	 * without an error. Apply the mode first, on its own; the ACL is
+	 * then set against the new mode.
 	 */
 	if (VATTR_IS_ACTIVE(vap, va_acl) && VATTR_IS_ACTIVE(vap, va_mode)) {
 		vattr_t mva;
@@ -3329,27 +3329,6 @@ zfs_vnop_setattr_cas(struct vnop_setattr_args *ap, uint32_t *cas_bsdflags)
 		if (error != 0)
 			return (error);
 		VATTR_CLEAR_ACTIVE(vap, va_mode);
-	}
-	/*
-	 * Both 'flags' and 'acl' can come to setattr, but without 'mode' set.
-	 * However, ZFS assumes 'mode' is also set. We need to look up 'mode' in
-	 * this case.
-	 */
-	if ((VATTR_IS_ACTIVE(vap, va_flags) || VATTR_IS_ACTIVE(vap, va_acl)) &&
-	    !VATTR_IS_ACTIVE(vap, va_mode)) {
-		uint64_t mode;
-
-		dprintf("fetching MODE for FLAGS or ACL\n");
-
-		if ((error = zfs_enter_verify_zp(zp->z_zfsvfs, zp, FTAG)) != 0)
-			return (error);
-		(void) sa_lookup(zp->z_sa_hdl, SA_ZPL_MODE(zp->z_zfsvfs), &mode,
-		    sizeof (mode));
-
-		VATTR_RETURN(vap, va_mode, mode);
-		VATTR_WANTED(vap, va_mode);
-
-		zfs_exit(zp->z_zfsvfs, FTAG);
 	}
 	if (VATTR_IS_ACTIVE(vap, va_flags)) {
 		/* One look at the flags, for the compare and the request. */
