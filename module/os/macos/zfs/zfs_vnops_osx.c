@@ -1670,6 +1670,7 @@ zfs_vnop_write(struct vnop_write_args *ap)
 	/* if (tx_bytes != 0) { */
 	if (!error) {
 		ubc_setsize(ap->a_vp, VTOZ(ap->a_vp)->z_size);
+		zfs_stale_pages_drop(VTOZ(ap->a_vp));
 	} else {
 		dprintf("%s error %d\n", __func__, error);
 	}
@@ -3932,6 +3933,17 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 			ubc_upl_abort_range(upl, upl_offset, len,
 			    (UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY));
 		return (EFAULT);
+	}
+
+	/*
+	 * A fault past EOF will leave an errored page behind. Say where
+	 * before reading the file size that the failure is then based on,
+	 * so that whoever extends the file knows of it: see
+	 * zfs_stale_pages_drop().
+	 */
+	if (off >= file_sz) {
+		zfs_stale_pages_note(zp, off, off + len);
+		file_sz = zp->z_size;
 	}
 
 	/*

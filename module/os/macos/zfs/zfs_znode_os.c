@@ -146,6 +146,7 @@ zfs_znode_cache_constructor(void *buf, void *arg, int kmflags)
 	list_link_init(&zp->z_link_node);
 
 	mutex_init(&zp->z_lock, NULL, MUTEX_DEFAULT, NULL);
+	mutex_init(&zp->z_stale_lock, NULL, MUTEX_DEFAULT, NULL);
 	rw_init(&zp->z_map_lock, NULL, RW_DEFAULT, NULL);
 	rw_init(&zp->z_parent_lock, NULL, RW_DEFAULT, NULL);
 	rw_init(&zp->z_name_lock, NULL, RW_DEFAULT, NULL);
@@ -176,6 +177,7 @@ zfs_znode_cache_destructor(void *buf, void *arg)
 	ASSERT(ZTOV(zp) == NULL);
 	ASSERT(!list_link_active(&zp->z_link_node));
 	mutex_destroy(&zp->z_lock);
+	mutex_destroy(&zp->z_stale_lock);
 	rw_destroy(&zp->z_map_lock);
 	rw_destroy(&zp->z_parent_lock);
 	rw_destroy(&zp->z_name_lock);
@@ -556,6 +558,7 @@ zfs_znode_alloc(zfsvfs_t *zfsvfs, dmu_buf_t *db, int blksz,
 	zp->z_sync_cnt = 0;
 
 	zp->z_is_mapped = 0;
+	zp->z_stale = 0;
 	zp->z_is_ctldir = 0;
 	zp->z_vid = 0;
 	zp->z_uid = 0;
@@ -1764,6 +1767,9 @@ zfs_extend(znode_t *zp, uint64_t end)
 
 	dmu_tx_commit(tx);
 
+	/* The file has grown: see zfs_stale_pages_drop(). */
+	zfs_stale_pages_drop(zp);
+
 	return (0);
 }
 
@@ -1970,6 +1976,120 @@ zfs_freesp_log(znode_t *zp, uint64_t off, uint64_t len)
 	dmu_tx_commit(tx);
 
 	return (0);
+}
+
+/*
+ * Pages left behind by page faults past the end of a mapped file.
+ *
+ * When a page fault past the end of a file fails (zfs_vnop_pagein()), XNU
+ * keeps the failed page in the file's VM object, marked as errored, until
+ * the faulting thread comes back to free it. If the file is extended in
+ * the meantime, another thread touching that page gets SIGBUS even though
+ * the offset is now inside the file. A file system cannot avoid leaving
+ * that page behind: a page-in can only fail the fault by giving the page
+ * back marked as errored. If it only returned an error, vm_fault_page()
+ * would not see that error and would retry forever. So such pages are
+ * invalidated after the file has been extended over them.
+ *
+ * Remembering where: z_stale holds one range of pages that covers every
+ * page-in that failed past the end of the file, packed into one word so
+ * that it changes atomically: a scale in the top 6 bits, then the first
+ * page and the page after the last in 29 bits each, both in units of
+ * 2^scale pages; 0 for "none". The scale is the smallest at which the
+ * end fits, so the range is exact below 2^29 pages and is rounded
+ * outwards by less than one part in 2^28 of the end above that.
+ * zfs_vnop_pagein() adds its request with zfs_stale_pages_note() before
+ * it reads the file size on which the failure is then based. A range
+ * larger than necessary is always safe, only slower to invalidate.
+ *
+ * Invalidating: zfs_stale_pages_drop() runs after an operation that may
+ * have extended the file, once the range lock is dropped and the
+ * transaction is committed (the same place where zfs_trunc() invalidates
+ * pages), from zfs_extend() and after zfs_write(). It invalidates the
+ * part of the range that is now inside the file and keeps the rest. A
+ * page-in that failed on the old size made its note before it read that
+ * size, so before the file was extended and before the range is read
+ * here; and XNU marked its page busy before that, so the invalidation
+ * waits for it. A page-in that makes its note later reads the new size.
+ * z_stale_lock makes a second extending thread wait for the first; it is
+ * taken only here, with no other lock held, and nothing that ubc_msync()
+ * can call takes it. A file with no failed page-in costs one comparison.
+ *
+ * Keeping data: the range can hold valid pages too. UBC_PUSHDIRTY writes
+ * the dirty ones before they are invalidated, and all of them are read
+ * again from the DMU when next touched. If ubc_msync() fails, or a note
+ * arrives meanwhile, the range is left as it is for the next extension.
+ */
+#define	ZFS_STALE_NONE		0ULL
+#define	ZFS_STALE_BITS		29
+#define	ZFS_STALE_MASK		((1ULL << ZFS_STALE_BITS) - 1)
+
+/*
+ * The range [first, end) in pages as one word: both numbers in units of
+ * 2^scale pages, with the smallest scale at which the end fits.
+ */
+static uint64_t
+zfs_stale_pack(uint64_t first, uint64_t end)
+{
+	uint64_t scale = 0;
+
+	while (((end - 1) >> scale) + 1 > ZFS_STALE_MASK)
+		scale++;
+	return ((scale << (2 * ZFS_STALE_BITS)) |
+	    ((first >> scale) << ZFS_STALE_BITS) | (((end - 1) >> scale) + 1));
+}
+
+static void
+zfs_stale_unpack(uint64_t s, uint64_t *first, uint64_t *end)
+{
+	uint64_t scale = s >> (2 * ZFS_STALE_BITS);
+
+	*first = ((s >> ZFS_STALE_BITS) & ZFS_STALE_MASK) << scale;
+	*end = (s & ZFS_STALE_MASK) << scale;
+}
+
+void
+zfs_stale_pages_note(znode_t *zp, uint64_t start, uint64_t end)
+{
+	uint64_t first = start >> PAGE_SHIFT;
+	uint64_t last = howmany(end, PAGE_SIZE);
+	uint64_t o, n, ofirst, oend;
+
+	if (last <= first)
+		return;
+	do {
+		o = zp->z_stale;
+		if (o == ZFS_STALE_NONE) {
+			n = zfs_stale_pack(first, last);
+		} else {
+			zfs_stale_unpack(o, &ofirst, &oend);
+			n = zfs_stale_pack(MIN(first, ofirst),
+			    MAX(last, oend));
+		}
+	} while (n != o && atomic_cas_64(&zp->z_stale, o, n) != o);
+}
+
+void
+zfs_stale_pages_drop(znode_t *zp)
+{
+	uint64_t o, first, end, size;
+
+	if (zp->z_stale == ZFS_STALE_NONE)
+		return;
+
+	mutex_enter(&zp->z_stale_lock);
+	o = zp->z_stale;
+	size = howmany(zp->z_size, PAGE_SIZE);
+	zfs_stale_unpack(o, &first, &end);
+	if (o != ZFS_STALE_NONE && first < size &&
+	    ubc_msync(ZTOV(zp), (off_t)(first << PAGE_SHIFT),
+	    (off_t)(MIN(end, size) << PAGE_SHIFT), NULL,
+	    UBC_PUSHDIRTY | UBC_INVALIDATE) == 0) {
+		/* Keep what is still past the end of the file. */
+		(void) atomic_cas_64(&zp->z_stale, o, (end <= size) ?
+		    ZFS_STALE_NONE : zfs_stale_pack(size, end));
+	}
+	mutex_exit(&zp->z_stale_lock);
 }
 
 /*
