@@ -2130,9 +2130,10 @@ zfs_getattr(vnode_t *vp, vattr_t *vap, int flags, cred_t *cr,
  *
  * The flags are compared once the transaction is assigned, and under
  * z_acl_lock, which is held until they are set.  chflags(2) sets its
- * flags here with z_acl_lock held too (zfs_vnop_setattr() adds the mode
- * to a flags request), so compare-and-swap callers exclude each other
- * and the setting done by chflags(2).  The lock is the file's own, and
+ * flags here with z_acl_lock held too (it is taken for every request
+ * with ATTR_XVATTR), so compare-and-swap callers exclude each other,
+ * the setting done by chflags(2), and the changes that setting an ACL
+ * makes to z_pflags.  The lock is the file's own, and
  * it is not held while waiting for the transaction.  Only the transfer
  * of a document id changes a BSD flag (UF_TRACKED) elsewhere, without
  * these locks: a compare-and-swap does not exclude it.
@@ -2747,7 +2748,8 @@ zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 			projid = ZFS_INVALID_PROJID;
 	}
 
-	if ((mask & (ATTR_UID|ATTR_GID|ATTR_MODE)) || cas_bsdflags != NULL)
+	if ((mask & (ATTR_UID|ATTR_GID|ATTR_MODE|ATTR_XVATTR)) ||
+	    cas_bsdflags != NULL)
 		mutex_enter(&zp->z_acl_lock);
 
 	if (cas_bsdflags != NULL) {
@@ -2959,7 +2961,8 @@ zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 		zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap,
 		    mask & ~ATTR_ACL, fuidp);
 
-	if ((mask & (ATTR_UID|ATTR_GID|ATTR_MODE)) || cas_bsdflags != NULL)
+	if ((mask & (ATTR_UID|ATTR_GID|ATTR_MODE|ATTR_XVATTR)) ||
+	    cas_bsdflags != NULL)
 		mutex_exit(&zp->z_acl_lock);
 
 	if (attrzp) {
