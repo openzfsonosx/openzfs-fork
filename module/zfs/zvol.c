@@ -1871,6 +1871,24 @@ zvol_remove_minors_impl(zvol_task_t *task)
 				continue;
 			}
 
+#ifdef __APPLE__
+			/*
+			 * zvol_set_hwtype_impl() replaces the device only
+			 * of a zvol that nobody has open. The count is
+			 * tested here, in the hold of zv_state_lock that
+			 * sets ZVOL_REMOVING, so that an open cannot come
+			 * in between: zvol_shutdown_minor() would wait
+			 * for its close, and then take the disk away.
+			 */
+			if (task != NULL &&
+			    task->zt_op == ZVOL_ASYNC_SET_HWTYPE &&
+			    zv->zv_open_count != 0) {
+				mutex_exit(&zv->zv_state_lock);
+				rw_exit(&zv->zv_suspend_lock);
+				continue;
+			}
+#endif
+
 			/*
 			 * Mark it and unlock. New entries will see the flag
 			 * and return ENXIO.
@@ -2121,11 +2139,23 @@ zvol_set_hwtype_impl(zvol_task_t *task)
 	if (!zvol_os_hwtype_stale(name, task->zt_value))
 		return;
 
+	/*
+	 * Remove this zvol's minor only, and only if it is still closed:
+	 * zvol_remove_minors_impl() tests that for this operation. If it
+	 * removed nothing, the device stays as it is.
+	 */
+	zvol_task_t rtask;
+	memset(&rtask, 0, sizeof (zvol_task_t));
+	rtask.zt_op = ZVOL_ASYNC_SET_HWTYPE;
+	strlcpy(rtask.zt_name1, name, sizeof (rtask.zt_name1));
+	rtask.zt_value = B_FALSE;
+
 	cookie = spl_fstrans_mark();
-	error = zvol_remove_minor_impl(name);
-	if (error == 0)
+	zvol_remove_minors_impl(&rtask);
+	if (rtask.zt_error == 0) {
 		error = zvol_os_create_minor(name);
-	zvol_task_update_status(task, 1, error == 0, error);
+		zvol_task_update_status(task, 1, error == 0, error);
+	}
 	spl_fstrans_unmark(cookie);
 }
 #endif

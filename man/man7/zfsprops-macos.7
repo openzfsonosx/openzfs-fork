@@ -141,11 +141,8 @@ volume open; the disk then disappears and reappears, perhaps under another
 device name.
 If the volume is in use, for example because a file system on it is mounted,
 the device is left alone and the change applies when the device is next
-created: after the pool is next imported, or after
-.Sy volmode
-is set to
-.Sy none
-and back.
+created: after the pool is next imported, or when the property is set again,
+to the same value, once nothing has the volume open.
 Other platforms ignore the property.
 The default value is
 .Sy default .
