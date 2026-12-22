@@ -1670,10 +1670,19 @@ zfs_vnop_write(struct vnop_write_args *ap)
 	/* if (tx_bytes != 0) { */
 	if (!error) {
 		ubc_setsize(ap->a_vp, VTOZ(ap->a_vp)->z_size);
-		zfs_stale_pages_drop(VTOZ(ap->a_vp));
 	} else {
 		dprintf("%s error %d\n", __func__, error);
 	}
+
+	/*
+	 * A write that returns an error may have made the file longer all
+	 * the same: one that wrote part of its data and then found the rest
+	 * of the caller's buffer unreadable, or one whose zil_commit()
+	 * failed. zfs_write() has told the UBC the new size in either case
+	 * (zfs_znode_update_vfs()), so the pages of failed faults have to
+	 * go in either case too.
+	 */
+	zfs_stale_pages_drop(VTOZ(ap->a_vp));
 
 	return (error);
 }
