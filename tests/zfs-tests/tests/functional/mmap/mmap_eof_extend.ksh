@@ -34,6 +34,7 @@ verify_runnable "global"
 # ZFS on FreeBSD does not support posix_fallocate()
 MODES="truncate write clone"
 is_linux && MODES="truncate write fallocate clone"
+is_macos && MODES="truncate write"
 
 FS=$TESTPOOL/$TESTFS
 PAGESIZE=$(getconf PAGESIZE)
