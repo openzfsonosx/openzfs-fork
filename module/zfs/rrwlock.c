@@ -189,6 +189,37 @@ rrw_enter_read(rrwlock_t *rrl, const void *tag)
 	rrw_enter_read_impl(rrl, B_FALSE, tag);
 }
 
+#ifdef __APPLE__
+/*
+ * Take a read lock if rrw_enter_read() would get it without waiting.
+ * Like it, this lets a thread that already holds the lock as reader in
+ * while a writer is waiting.
+ */
+boolean_t
+rrw_tryenter_read(rrwlock_t *rrl, const void *tag)
+{
+	mutex_enter(&rrl->rr_lock);
+	ASSERT(rrl->rr_writer != curthread);
+
+	if (rrl->rr_writer != NULL || (rrl->rr_writer_wanted &&
+	    zfs_refcount_is_zero(&rrl->rr_anon_rcount) &&
+	    rrn_find(rrl) == NULL)) {
+		mutex_exit(&rrl->rr_lock);
+		return (B_FALSE);
+	}
+
+	if (rrl->rr_writer_wanted || rrl->rr_track_all) {
+		/* may or may not be a re-entrant enter */
+		rrn_add(rrl, tag);
+		(void) zfs_refcount_add(&rrl->rr_linked_rcount, tag);
+	} else {
+		(void) zfs_refcount_add(&rrl->rr_anon_rcount, tag);
+	}
+	mutex_exit(&rrl->rr_lock);
+	return (B_TRUE);
+}
+#endif
+
 /*
  * take a read lock even if there are pending write lock requests. if we want
  * to take a lock reentrantly, but from different threads (that have a
@@ -354,6 +385,14 @@ rrm_enter_read(rrmlock_t *rrl, const void *tag)
 {
 	rrw_enter_read(&rrl->locks[RRM_TD_LOCK()], tag);
 }
+
+#ifdef __APPLE__
+boolean_t
+rrm_tryenter_read(rrmlock_t *rrl, const void *tag)
+{
+	return (rrw_tryenter_read(&rrl->locks[RRM_TD_LOCK()], tag));
+}
+#endif
 
 void
 rrm_enter_write(rrmlock_t *rrl)
