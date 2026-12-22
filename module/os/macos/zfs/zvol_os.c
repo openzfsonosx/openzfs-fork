@@ -568,7 +568,13 @@ static kmutex_t zvol_os_resize_lock;
 int
 zvol_os_update_volsize(zvol_state_t *zv, uint64_t volsize)
 {
-	zv->zv_volsize = volsize;
+	/*
+	 * zvol_set_volsize() has stored the size in zv_volsize under
+	 * zv_state_lock. It is not stored again here, without the lock:
+	 * of two calls that overlap, the one that stored first could
+	 * otherwise store last, and leave its size in the device.
+	 */
+	(void) volsize;
 
 	/*
 	 * Give the new size to the IOMedia object, so that IOKit and the
