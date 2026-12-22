@@ -104,6 +104,22 @@ zfs_rangelock_cb(zfs_locked_range_t *new, void *arg)
 	}
 
 	/*
+	 * A write starting past the end of the file also extends the file
+	 * over the rest of its last page, which zfs_zero_eof_page() has to
+	 * zero first, so lock from the current end of file.
+	 */
+	if (new->lr_offset > zp->z_size &&
+	    P2PHASE(zp->z_size, PAGE_SIZE) != 0) {
+		uint64_t gap = new->lr_offset - zp->z_size;
+
+		new->lr_offset = zp->z_size;
+		if (new->lr_length > UINT64_MAX - gap)
+			new->lr_length = UINT64_MAX;
+		else
+			new->lr_length += gap;
+	}
+
+	/*
 	 * If we need to grow the block size then lock the whole file range.
 	 */
 	uint64_t end_size = MAX(zp->z_size, new->lr_offset + new->lr_length);
@@ -1672,18 +1688,52 @@ zfs_no_putpage(struct vnode *vp, page_t *pp, u_offset_t *offp, size_t *lenp,
  * Zero the cached part of the file's last page past the end of the file,
  * up to end, before the file is extended to end or beyond.
  *
- * On Linux and FreeBSD this clears stale data a shared mapping left past
- * the old end of file, so it does not resurface once the file grows over
- * it. zn_has_cached_data() here only tracks whether the file has ever been
- * mapped (zp->z_is_mapped), and zeroing a sub-range of a UBC page is not
- * wired up yet. Left a no-op for now; this does not regress anything,
- * since macOS never zeroed this range before this function existed
- * upstream.
+ * Stores through a shared mapping can leave data in that part of the
+ * page. Once the file is extended over it, mappedread() returns it
+ * from the page, and if the page is dirty, page-out writes it to disk.
+ *
+ * lr is the caller's RL_WRITER range lock, which zfs_rangelock_cb()
+ * extends down to the end of the file. Nothing is zeroed outside of
+ * it. The page is taken and zeroed as ubc_setsize() does for the last
+ * page of a file that shrinks. A page that is not resident needs
+ * nothing: it will be read from the DMU, which has no data there.
+ * No transaction is held here, so waiting for a busy page is safe.
  */
 void
 zfs_zero_eof_page(znode_t *zp, zfs_locked_range_t *lr, uint64_t end)
 {
-	(void) zp, (void) lr, (void) end;
+	vnode_t *vp = ZTOV(zp);
+	uint64_t size = zp->z_size;
+	upl_t upl = NULL;
+	upl_page_info_t *pl = NULL;
+
+	ASSERT3U(lr->lr_type, ==, RL_WRITER);
+
+	if (end <= size || P2PHASE(size, PAGE_SIZE) == 0 ||
+	    lr->lr_offset > size)
+		return;
+
+	end = MIN(end, P2ROUNDUP(size, PAGE_SIZE));
+	if (lr->lr_length != UINT64_MAX)
+		end = MIN(end, lr->lr_offset + lr->lr_length);
+	if (end <= size)
+		return;
+
+	if (vp == NULL || !zn_has_cached_data(zp, size, end - 1) ||
+	    !ubc_pages_resident(vp))
+		return;
+
+	if (ubc_create_upl(vp, (off_t)P2ALIGN(size, PAGE_SIZE), PAGE_SIZE,
+	    &upl, &pl, UPL_SET_LITE | UPL_WILL_MODIFY) != KERN_SUCCESS ||
+	    upl == NULL)
+		return;
+
+	if (pl != NULL && upl_valid_page(pl, 0)) {
+		cluster_zero(upl, (upl_offset_t)P2PHASE(size, PAGE_SIZE),
+		    (int)(end - size), NULL);
+	}
+	(void) ubc_upl_abort_range(upl, 0, PAGE_SIZE,
+	    UPL_ABORT_FREE_ON_EMPTY);
 }
 
 /*
