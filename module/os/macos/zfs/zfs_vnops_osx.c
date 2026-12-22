@@ -3857,6 +3857,30 @@ zfs_vnop_link(struct vnop_link_args *ap)
 	return (error);
 }
 
+/*
+ * Give back the pages of a page-in that cannot be done. XNU hands them
+ * to zfs_vnop_pagein() busy and keeps them so until they are committed
+ * or aborted, whatever the function returns; and it does not pass our
+ * return value on to the fault, which fails only when it finds its page
+ * marked as errored. So the pages are aborted with UPL_ABORT_ERROR, and
+ * zeroed first, because such a page stays in the vnode's object until
+ * the faulting thread frees it: see the comment on EOF below.
+ */
+static void
+zfs_pagein_fail(upl_t upl, vm_offset_t upl_offset, size_t len, int flags)
+{
+	caddr_t vaddr = NULL;
+
+	if (flags & UPL_NOCOMMIT)
+		return;
+	if (ubc_upl_map(upl, (vm_offset_t *)&vaddr) == KERN_SUCCESS) {
+		memset(vaddr + upl_offset, 0, len);
+		ubc_upl_unmap(upl);
+	}
+	ubc_upl_abort_range(upl, upl_offset, len,
+	    (UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY));
+}
+
 int
 zfs_vnop_pagein(struct vnop_pagein_args *ap)
 #if 0
@@ -3899,8 +3923,10 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 		return (EINVAL);
 	}
 
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
+	if ((error = zfs_enter(zfsvfs, FTAG)) != 0) {
+		zfs_pagein_fail(upl, upl_offset, len, flags);
 		return (error);
+	}
 
 	file_sz = zp->z_size;
 
@@ -3908,9 +3934,7 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 	if ((off < 0) || (len & PAGE_MASK) || (upl_offset & PAGE_MASK)) {
 		dprintf("size error\n");
 		zfs_exit(zfsvfs, FTAG);
-		if (!(flags & UPL_NOCOMMIT))
-			ubc_upl_abort_range(upl, upl_offset, len,
-			    (UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY));
+		zfs_pagein_fail(upl, upl_offset, len, flags);
 		return (EFAULT);
 	}
 
@@ -3938,8 +3962,16 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 
 	if (ubc_upl_map(upl, (vm_offset_t *)&vaddr) != KERN_SUCCESS) {
 		dprintf("zfs_vnop_pagein: failed to ubc_upl_map");
+		/*
+		 * The pages cannot be zeroed, so they are not marked as
+		 * errored: aborted like this they are freed, and the
+		 * fault comes back for them. Only our range: the page
+		 * list is XNU's, and it may call us again for another
+		 * part of it.
+		 */
 		if (!(flags & UPL_NOCOMMIT))
-			(void) ubc_upl_abort(upl, 0);
+			ubc_upl_abort_range(upl, upl_offset, len,
+			    UPL_ABORT_FREE_ON_EMPTY);
 		if (need_unlock)
 			rw_exit(&zp->z_map_lock);
 		zfs_exit(zfsvfs, FTAG);
