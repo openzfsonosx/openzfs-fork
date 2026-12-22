@@ -4482,7 +4482,7 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 	dmu_tx_hold_write(tx, zp->z_id, ap->a_f_offset, a_size);
 
 	if (z_sa_hdl != NULL) {
-		dmu_tx_hold_sa(tx, zp->z_sa_hdl, B_FALSE);
+		dmu_tx_hold_sa(tx, zp->z_sa_hdl, ZFS_SEQ_MAY_GROW(zp));
 	}
 
 	zfs_sa_upgrade_txholds(tx, zp);
@@ -4502,6 +4502,7 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 	int64_t offset = 0;
 	int64_t isize = (int64_t)a_size;
 	int64_t pg_index;
+	boolean_t written = B_FALSE;
 
 	/* Find last present page from the back (your safety logic) */
 	for (pg_index = (isize / PAGE_SIZE); pg_index > 0; ) {
@@ -4618,6 +4619,7 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 
 		if (error == 0 && merror)
 			error = merror;
+		written = B_TRUE;
 
 		f_offset += xsize;
 		offset   += xsize;
@@ -4627,10 +4629,10 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 
 	dprintf("ZPO2: while complete error=%d\n", error);
 
-	/* Log + commit tx */
-	if (error == 0) {
+	/* Times, log + commit tx. Nothing to record if no page was dirty. */
+	if (error == 0 && written) {
 		uint64_t mtime[2], ctime[2];
-		sa_bulk_attr_t bulk[3];
+		sa_bulk_attr_t bulk[4];
 		int count = 0;
 
 		SA_ADD_BULK_ATTR(bulk, count, SA_ZPL_MTIME(zfsvfs), NULL,
@@ -4641,6 +4643,9 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 		    &zp->z_pflags, 8);
 
 		zfs_tstamp_update_setup(zp, CONTENT_MODIFIED, mtime, ctime);
+		ZFS_PERSIST_SEQ(zp, bulk, count);
+		error = sa_bulk_update(zp->z_sa_hdl, bulk, count, tx);
+		ASSERT0(error);
 		/*
 		 * When we will zil_commit() below, ask for WR_COPIED so the
 		 * data is copied into the log record now, instead of being
