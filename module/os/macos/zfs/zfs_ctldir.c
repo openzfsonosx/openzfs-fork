@@ -1412,15 +1412,19 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 		if (strncmp(zcm->zcm_name, osname, sizeof (zcm->zcm_name)) == 0)
 			break;
 	}
-	mutex_exit(&zfsctl_mounts_lock);
 
-	/* Is there someone to wake up? */
+	/*
+	 * Is there someone to wake up?  zfsctl_mounts_lock is kept until
+	 * we are done with the record: a waiter that has timed out takes
+	 * that lock to remove its record from the list, and then frees it.
+	 * No waiter holds both locks at once.
+	 */
 	if (zcm != NULL) {
 		mutex_enter(&zcm->zcm_lock);
 		root_vnode = zcm->zcm_vnode;
 		/*
-		 * The waiter holds the vnode until it has this lock again,
-		 * so this is the place to read the vnode id.
+		 * The waiter holds the vnode at least until it has removed
+		 * its record, so this is the place to read the vnode id.
 		 */
 		if (root_vnode != NULL)
 			root_vid = vnode_vid(root_vnode);
@@ -1428,6 +1432,7 @@ zfsctl_mount_signal(char *osname, boolean_t mounting)
 		mutex_exit(&zcm->zcm_lock);
 		dprintf("%s: mount waiter found and signalled\n", __func__);
 	}
+	mutex_exit(&zfsctl_mounts_lock);
 
 	zfsctl_unmount_delay_t *zcu;
 
