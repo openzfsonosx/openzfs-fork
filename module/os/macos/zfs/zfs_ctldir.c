@@ -757,6 +757,7 @@ zfsctl_vnop_readdir_root(struct vnop_readdir_args *ap)
 		return (error);
 
 	*ap->a_numdirent = 0;
+	*ap->a_eofflag = 0;
 
 	offset = zfs_uio_offset(uio);
 
@@ -843,6 +844,7 @@ zfsctl_vnop_readdir_snapdir(struct vnop_readdir_args *ap)
 		return (error);
 
 	*ap->a_numdirent = 0;
+	*ap->a_eofflag = 0;
 
 	offset = zfs_uio_offset(uio);
 
@@ -938,6 +940,7 @@ zfsctl_vnop_readdir_snapdirs(struct vnop_readdir_args *ap)
 		return (error);
 
 	*ap->a_numdirent = 0;
+	*ap->a_eofflag = 0;
 
 	offset = zfs_uio_offset(uio);
 
