@@ -195,21 +195,22 @@ retry:
 		 * ordering - zv_suspend_lock before zv_state_lock
 		 */
 		if (zv->zv_open_count == 0 || takesuspend) {
-			ret |= ZVOL_LOCK_SUSPEND;
+			/*
+			 * Never sleep on zv_suspend_lock here: zvol_state_lock
+			 * is held. A receive keeps zv_suspend_lock as writer
+			 * across dmu_recv_end(), which waits for a task that
+			 * creates the snapshot's minor, and that task needs
+			 * zvol_state_lock as writer. Drop everything and
+			 * start again.
+			 */
 			if (!rw_tryenter(&zv->zv_suspend_lock, RW_READER)) {
 				mutex_exit(&zv->zv_state_lock);
-				rw_enter(&zv->zv_suspend_lock, RW_READER);
-				mutex_enter(&zv->zv_state_lock);
-				/*
-				 * Check to see if zv_suspend_lock is needed.
-				 * A caller that asked for it (close) keeps
-				 * it: the count is still 1 at a last close.
-				 */
-				if (!takesuspend && zv->zv_open_count != 0) {
-					rw_exit(&zv->zv_suspend_lock);
-					ret &= ~ZVOL_LOCK_SUSPEND;
-				}
+				rw_exit(&zvol_state_lock);
+				/* Let's not busy loop */
+				delay(MSEC_TO_TICK(10));
+				goto retry;
 			}
+			ret |= ZVOL_LOCK_SUSPEND;
 		}
 
 		/*
