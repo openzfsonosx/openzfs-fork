@@ -3932,9 +3932,31 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 		return (EINVAL);
 	}
 
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0) {
+	/*
+	 * Do not sleep for the teardown lock with the pages in hand. They
+	 * are busy, and whoever holds the lock as writer (rollback,
+	 * receive, unmount) may have to wait for the file's busy pages:
+	 * zfs_resume_fs() invalidates the pages of every file. If the
+	 * lock is not to be had at once, give the pages back without the
+	 * error flag, which frees them, and return: XNU finds no page
+	 * and sends the fault here again. It does not look at what we
+	 * return, except that for EAGAIN and EPERM it aborts the pages
+	 * itself, so not those. Do not wait for the lock here even with
+	 * our own pages given back: XNU's page list can hold further
+	 * runs of busy pages that it has yet to call us for. One tick,
+	 * so that the faulting thread does not spin.
+	 */
+	if (!ZFS_TEARDOWN_TRY_ENTER_READ(zfsvfs, FTAG)) {
+		if (!(flags & UPL_NOCOMMIT))
+			ubc_upl_abort_range(upl, upl_offset, len,
+			    UPL_ABORT_FREE_ON_EMPTY);
+		delay(1);
+		return (EBUSY);
+	}
+	if (zfsvfs->z_unmounted) {
+		zfs_exit(zfsvfs, FTAG);
 		zfs_pagein_fail(upl, upl_offset, len, flags);
-		return (error);
+		return (SET_ERROR(EIO));
 	}
 
 	file_sz = zp->z_size;
