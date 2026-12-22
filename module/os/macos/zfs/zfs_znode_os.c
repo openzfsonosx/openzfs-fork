@@ -2017,8 +2017,17 @@ zfs_freesp_log(znode_t *zp, uint64_t off, uint64_t len)
  *
  * Keeping data: the range can hold valid pages too. UBC_PUSHDIRTY writes
  * the dirty ones before they are invalidated, and all of them are read
- * again from the DMU when next touched. If ubc_msync() fails, or a note
- * arrives meanwhile, the range is left as it is for the next extension.
+ * again from the DMU when next touched.
+ *
+ * The drop takes the recorded range out of z_stale before it
+ * invalidates, and afterwards puts back what it did not invalidate: the
+ * part past the end of the file, or all of it if ubc_msync() failed. So
+ * a note made while the drop runs always changes z_stale and is never
+ * lost, even when the range it adds was covered by the range being
+ * dropped. A second thread that extends the file meanwhile may find
+ * z_stale empty and return; for that the drop looks at the file size
+ * again after putting the rest back, and goes round again if the file
+ * has grown over it.
  */
 #define	ZFS_STALE_NONE		0ULL
 #define	ZFS_STALE_BITS		29
@@ -2048,11 +2057,10 @@ zfs_stale_unpack(uint64_t s, uint64_t *first, uint64_t *end)
 	*end = (s & ZFS_STALE_MASK) << scale;
 }
 
-void
-zfs_stale_pages_note(znode_t *zp, uint64_t start, uint64_t end)
+/* Add the pages [first, last) to the recorded range. */
+static void
+zfs_stale_merge(znode_t *zp, uint64_t first, uint64_t last)
 {
-	uint64_t first = start >> PAGE_SHIFT;
-	uint64_t last = howmany(end, PAGE_SIZE);
 	uint64_t o, n, ofirst, oend;
 
 	if (last <= first)
@@ -2070,6 +2078,12 @@ zfs_stale_pages_note(znode_t *zp, uint64_t start, uint64_t end)
 }
 
 void
+zfs_stale_pages_note(znode_t *zp, uint64_t start, uint64_t end)
+{
+	zfs_stale_merge(zp, start >> PAGE_SHIFT, howmany(end, PAGE_SIZE));
+}
+
+void
 zfs_stale_pages_drop(znode_t *zp)
 {
 	uint64_t o, first, end, size;
@@ -2078,16 +2092,40 @@ zfs_stale_pages_drop(znode_t *zp)
 		return;
 
 	mutex_enter(&zp->z_stale_lock);
-	o = zp->z_stale;
-	size = howmany(zp->z_size, PAGE_SIZE);
-	zfs_stale_unpack(o, &first, &end);
-	if (o != ZFS_STALE_NONE && first < size &&
-	    ubc_msync(ZTOV(zp), (off_t)(first << PAGE_SHIFT),
-	    (off_t)(MIN(end, size) << PAGE_SHIFT), NULL,
-	    UBC_PUSHDIRTY | UBC_INVALIDATE) == 0) {
-		/* Keep what is still past the end of the file. */
-		(void) atomic_cas_64(&zp->z_stale, o, (end <= size) ?
-		    ZFS_STALE_NONE : zfs_stale_pack(size, end));
+	for (;;) {
+		/* Take the range; notes from now on start a new one. */
+		do {
+			o = zp->z_stale;
+		} while (o != ZFS_STALE_NONE &&
+		    atomic_cas_64(&zp->z_stale, o, ZFS_STALE_NONE) != o);
+		if (o == ZFS_STALE_NONE)
+			break;
+
+		zfs_stale_unpack(o, &first, &end);
+		size = howmany(zp->z_size, PAGE_SIZE);
+		if (first < size) {
+			if (ubc_msync(ZTOV(zp), (off_t)(first << PAGE_SHIFT),
+			    (off_t)(MIN(end, size) << PAGE_SHIFT), NULL,
+			    UBC_PUSHDIRTY | UBC_INVALIDATE) != 0) {
+				/* Keep all of it for the next extension. */
+				zfs_stale_merge(zp, first, end);
+				break;
+			}
+			/*
+			 * Done up to the size used above, unless the file
+			 * was shortened meanwhile: a page-in that failed on
+			 * the shorter size may have its page below it.
+			 */
+			first = MIN(MIN(end, size),
+			    howmany(zp->z_size, PAGE_SIZE));
+		}
+		if (first >= end)
+			continue;
+
+		/* Put back what is still past the end of the file. */
+		zfs_stale_merge(zp, first, end);
+		if (howmany(zp->z_size, PAGE_SIZE) <= first)
+			break;
 	}
 	mutex_exit(&zp->z_stale_lock);
 }
