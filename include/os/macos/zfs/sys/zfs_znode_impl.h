@@ -70,6 +70,8 @@ extern int zfs_zget_ext(zfsvfs_t *zfsvfs, uint64_t obj_num,
 	uint64_t		z_links;	\
 	uint32_t		z_vid;	\
 	boolean_t		z_is_mapped;		\
+	uint64_t		z_stale;		\
+	kmutex_t		z_stale_lock;		\
 	uint32_t		z_document_id;		\
 	uint64_t		z_finder_parentid;	\
 	boolean_t		z_finder_hardlink;	\
@@ -197,6 +199,10 @@ extern int zfs_freesp_keepsize(struct znode *, uint64_t, uint64_t);
 extern zil_get_data_t zfs_get_data;
 extern zil_replay_func_t *const zfs_replay_vector[TX_MAX_TYPE];
 extern int zfsfstype;
+
+extern void zfs_stale_pages_note(struct znode *zp, uint64_t start,
+    uint64_t end);
+extern void zfs_stale_pages_drop(struct znode *zp);
 
 extern int zfs_znode_parent_and_name(struct znode *zp, struct znode **dzpp,
     char *buf);
