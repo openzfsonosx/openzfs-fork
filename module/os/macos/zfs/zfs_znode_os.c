@@ -2079,7 +2079,13 @@ zfs_freesp_log(znode_t *zp, uint64_t off, uint64_t len)
  *
  * Keeping data: the range can hold valid pages too. UBC_PUSHDIRTY writes
  * the dirty ones before they are invalidated, and all of them are read
- * again from the DMU when next touched.
+ * again from the DMU when next touched. Without UBC_SYNC ubc_msync()
+ * does not report a page-out that failed, and none is asked for: XNU
+ * keeps a page whose page-out was aborted, still dirty, so nothing is
+ * lost, and such a page is a valid one, not one left by a failed fault.
+ * UBC_SYNC would add a zil_commit() to every write that extends a file
+ * with a recorded range, and would stop at the first failure and leave
+ * the pages behind it in place.
  *
  * The drop takes the recorded range out of z_stale before it
  * invalidates, and afterwards puts back what it did not invalidate: the
