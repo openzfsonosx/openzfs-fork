@@ -951,10 +951,48 @@ zvol_os_set_disk_ro(zvol_state_t *zv, int flags)
 	// set_disk_ro(zv->zv_zso->zvo_disk, flags);
 }
 
+/* Called with a hold from zvol_os_async_hold(), which it releases. */
+static void
+zvol_os_resize_device_cb(zvol_state_t *zv, void *param)
+{
+	(void) param;
+
+	/*
+	 * zvol_setup_zv() stores the new size after it has called
+	 * zvol_os_set_capacity(), with zv_state_lock held throughout.
+	 * Wait for that before the device reads zv_volsize.
+	 */
+	mutex_enter(&zv->zv_state_lock);
+	mutex_exit(&zv->zv_state_lock);
+
+	if (!(zv->zv_flags & ZVOL_REMOVING)) {
+		mutex_enter(&zvol_os_resize_lock);
+		(void) zvolSetVolsize(zv);
+		mutex_exit(&zvol_os_resize_lock);
+	}
+
+	zvol_os_async_rele(zv);
+}
+
+/*
+ * Called from zvol_setup_zv() with the size read from the dataset, at a
+ * first open and when a suspended zvol is resumed. A rollback or a
+ * receive can have changed the size. The IOMedia cannot be given the
+ * new size here: zv_state_lock is held, and a first open runs inside
+ * IOKit's open of the device. Do it on a taskq, as a rename does.
+ */
 void
 zvol_os_set_capacity(zvol_state_t *zv, uint64_t capacity)
 {
-	// set_capacity(zv->zv_zso->zvo_disk, capacity);
+	ASSERT(MUTEX_HELD(&zv->zv_state_lock));
+
+	if ((capacity << 9) == zv->zv_volsize ||
+	    zv->zv_zso->zvo_iokitdev == NULL ||
+	    (zv->zv_flags & ZVOL_REMOVING))
+		return;
+
+	zvol_os_async_hold(zv);
+	zvol_os_spawn(zv, zvol_os_resize_device_cb, NULL);
 }
 
 int
