@@ -4651,9 +4651,19 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 		 * data is copied into the log record now, instead of being
 		 * fetched later through zfs_get_data() and the rangelock.
 		 */
-		zfs_log_write(zfsvfs->z_log, tx, TX_WRITE, zp, ap->a_f_offset,
-		    a_size, (a_flags & UPL_IOSYNC) ? B_TRUE : B_FALSE, B_FALSE,
-		    NULL, NULL);
+		/*
+		 * XNU asks for whole pages, but the file may end inside the
+		 * last one. bluster_pageout() wrote up to filesize only, so
+		 * log no more than that: a longer record would make replay
+		 * extend the file to the page boundary.
+		 */
+		if (ap->a_f_offset < filesize) {
+			zfs_log_write(zfsvfs->z_log, tx, TX_WRITE, zp,
+			    ap->a_f_offset,
+			    MIN(a_size, filesize - ap->a_f_offset),
+			    (a_flags & UPL_IOSYNC) ? B_TRUE : B_FALSE, B_FALSE,
+			    NULL, NULL);
+		}
 	}
 	dmu_tx_commit(tx);
 	tx = NULL;
