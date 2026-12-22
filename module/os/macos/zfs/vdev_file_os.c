@@ -172,7 +172,7 @@ typedef struct vdev_file_reopen {
 } vdev_file_reopen_t;
 
 static void
-vdev_file_reopen_task(void *arg)
+vdev_file_reopen_thread(void *arg)
 {
 	vdev_file_reopen_t *vr = arg;
 	vdev_t *vd = vr->vr_vd;
@@ -186,10 +186,13 @@ vdev_file_reopen_task(void *arg)
 			zfs_file_close(fp);
 	}
 
+	/* vr is on the waiter's stack: not used after the lock is dropped. */
 	mutex_enter(&vr->vr_lock);
 	vr->vr_done = B_TRUE;
 	cv_signal(&vr->vr_cv);
 	mutex_exit(&vr->vr_lock);
+
+	thread_exit();
 }
 
 int
@@ -208,13 +211,19 @@ vdev_file_os_io_start(zio_t *zio)
 		 * unprivileged or sandboxed one is refused, and the I/O
 		 * fails. The file was opened with sufficient rights at
 		 * import, so open it again from a kernel thread.
+		 *
+		 * The thread is made for this one open. A task on
+		 * system_taskq can end up on that queue's single
+		 * backing thread, behind a task that waits for I/O on
+		 * this pool, and that I/O may be the one waiting here.
+		 * A reopen happens once after each close at unmount.
 		 */
 		vr.vr_vd = vd;
 		vr.vr_done = B_FALSE;
 		mutex_init(&vr.vr_lock, NULL, MUTEX_DEFAULT, NULL);
 		cv_init(&vr.vr_cv, NULL, CV_DEFAULT, NULL);
-		VERIFY3U(taskq_dispatch(system_taskq, vdev_file_reopen_task,
-		    &vr, TQ_SLEEP), !=, TASKQID_INVALID);
+		(void) thread_create(NULL, 0, vdev_file_reopen_thread, &vr,
+		    0, &p0, TS_RUN, minclsyspri);
 		mutex_enter(&vr.vr_lock);
 		while (!vr.vr_done)
 			cv_wait(&vr.vr_cv, &vr.vr_lock);
