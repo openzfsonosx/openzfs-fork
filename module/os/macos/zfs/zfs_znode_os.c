@@ -1210,23 +1210,42 @@ again:
 		}
 
 		/*
-		 * Due to vnode_create() -> zfs_fsync() -> zil_commit() ->
-		 * zget() -> vnode_getwithvid() -> deadlock. Unsure why
-		 * vnode_getwithvid() ends up sleeping in msleep() but
-		 * vnode_get() does not.
-		 * As we can deadlock here using vnode_getwithvid() we will use
-		 * the simpler vnode_get() in the ASYNC cases. We verify the
-		 * vids match below.
+		 * vnode_get() succeeds on a vnode that is being reclaimed
+		 * whenever anybody holds an iocount on it, as the reclaiming
+		 * thread usually does. An iocount taken once the reclaim is
+		 * past its wait for iocounts keeps nothing:
+		 * zfs_vnop_reclaim() clears ZTOV(zp) and frees zp under the
+		 * caller (a lookup that then returns success without a
+		 * vnode panics in XNU).
+		 *
+		 * An iocount taken while the vnode is not yet marked for
+		 * reclaim is one the reclaim has to wait for, so: take it
+		 * with vnode_get() and look at the mark afterwards. Only if
+		 * the vnode is in reclaim, wait for that to end with
+		 * vnode_getwithvid(), which then fails because the vid has
+		 * changed, and look the object up again. Not
+		 * vnode_getwithvid() straight away: it also sleeps for a
+		 * vnode that XNU has suspended (rmdir of a non-empty
+		 * directory does that, and then calls VNOP_READDIR), and we
+		 * may hold the teardown lock.
+		 *
+		 * The zil (ZGET_FLAG_ASYNC) cannot wait: the reclaim of a
+		 * file with dirty pages waits for a zil_commit(), whose
+		 * zfs_get_data() comes here for the same object.
 		 */
-#if 0
-// Let's try just using vnode_get() for now, avoid zfs_get_data #ifdef
-		if ((flags & ZGET_FLAG_ASYNC))
+		if ((flags & ZGET_FLAG_ASYNC)) {
 			err = vnode_get(vp);
-		else
-			err = vnode_getwithvid(vp, vid);
-#else
-		err = vnode_get(vp);
-#endif
+		} else {
+			err = ENOENT;
+			if (!vnode_isrecycled(vp) &&
+			    (err = vnode_get(vp)) == 0 &&
+			    (vnode_isrecycled(vp) || vnode_vid(vp) != vid)) {
+				vnode_put(vp);
+				err = ENOENT;
+			}
+			if (err != 0)
+				err = vnode_getwithvid(vp, vid);
+		}
 
 		if (err != 0) {
 			dprintf("ZFS: vnode_get() returned %d\n", err);
