@@ -2803,14 +2803,26 @@ zfsvfs_teardown(zfsvfs_t *zfsvfs, boolean_t unmounting)
 			/*
 			 * z_vnode can be NULL: an async zget may still be
 			 * attaching it, and zfs_vnop_reclaim() clears it
-			 * before taking z_teardown_inactive_lock. Once
-			 * VN_HOLD() succeeds, our iocount keeps vp alive.
+			 * before taking z_teardown_inactive_lock.
+			 *
+			 * Not VN_HOLD(), which is vnode_getwithref() and
+			 * sleeps for a vnode that is being reclaimed or that
+			 * XNU has suspended: the reclaim needs
+			 * z_teardown_inactive_lock, and the thread that
+			 * suspended the vnode (rmdir of a non-empty
+			 * directory) calls VNOP_READDIR and VNOP_CLOSE and
+			 * waits for the teardown lock; we hold both.
+			 * vnode_get() does not sleep. A vnode in reclaim is
+			 * left alone: its znode goes when we release the
+			 * lock. Otherwise our iocount keeps vp alive.
 			 */
 			vp = ZTOV(zp);
-			if (vp != NULL && VN_HOLD(vp) == 0) {
-				vnode_ref(vp);
-				zp->z_suspended = B_TRUE;
-				VN_RELE(vp);
+			if (vp != NULL && vnode_get(vp) == 0) {
+				if (!vnode_isrecycled(vp)) {
+					vnode_ref(vp);
+					zp->z_suspended = B_TRUE;
+				}
+				vnode_put(vp);
 			}
 		}
 		mutex_exit(&zfsvfs->z_znodes_lock);
@@ -3560,7 +3572,12 @@ zfs_resume_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 		/* see comment in zfs_suspend_fs() */
 		if (zp->z_suspended) {
 			struct vnode *vp = ZTOV(zp);
-			if (vp != NULL && vnode_getwithref(vp) == 0) {
+			/*
+			 * vnode_get(), not vnode_getwithref(): see
+			 * zfsvfs_teardown(). The usecount taken there
+			 * has kept the vnode from being reclaimed.
+			 */
+			if (vp != NULL && vnode_get(vp) == 0) {
 				vnode_rele(vp);
 				zfs_zrele_async(zp);
 				zp->z_suspended = B_FALSE;
