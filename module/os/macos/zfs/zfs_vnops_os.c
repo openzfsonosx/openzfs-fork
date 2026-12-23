@@ -2145,7 +2145,7 @@ zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 	boolean_t	cas_lost = B_FALSE;
 	vnode_t		*vp = ZTOV(zp);
 	zfsvfs_t	*zfsvfs = zp->z_zfsvfs;
-	objset_t	*os = zfsvfs->z_os;
+	objset_t	*os;
 	zilog_t		*zilog;
 	dmu_tx_t	*tx;
 	vattr_t		oldva;
@@ -2178,6 +2178,11 @@ zfs_setattr_cas(znode_t *zp, vattr_t *vap, int flags, cred_t *cr,
 	if ((error = zfs_enter_verify_zp(zfsvfs, zp, FTAG)) != 0)
 		return (error);
 
+	/*
+	 * Not before zfs_enter(): a rollback or receive that this thread
+	 * waited for there has replaced the objset.
+	 */
+	os = zfsvfs->z_os;
 	zilog = zfsvfs->z_log;
 
 	/*
