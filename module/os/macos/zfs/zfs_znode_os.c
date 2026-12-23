@@ -1231,9 +1231,23 @@ again:
 		 *
 		 * The zil (ZGET_FLAG_ASYNC) cannot wait: the reclaim of a
 		 * file with dirty pages waits for a zil_commit(), whose
-		 * zfs_get_data() comes here for the same object.
+		 * zfs_get_data() comes here for the same object. It asks
+		 * with ZGET_FLAG_NOWAIT to be told EBUSY instead of being
+		 * given a znode that the reclaim is about to free; it then
+		 * waits for the txg. The other ZGET_FLAG_ASYNC callers
+		 * (zfs_rmnode(), zfs_purgedir()) cannot do without the
+		 * znode and are left as they were.
 		 */
-		if ((flags & ZGET_FLAG_ASYNC)) {
+		if ((flags & ZGET_FLAG_NOWAIT)) {
+			err = vnode_get(vp);
+			if (err == 0 &&
+			    (vnode_isrecycled(vp) || vnode_vid(vp) != vid)) {
+				vnode_put(vp);
+				err = EBUSY;
+			}
+			if (err != 0)
+				return (SET_ERROR(EBUSY));
+		} else if ((flags & ZGET_FLAG_ASYNC)) {
 			err = vnode_get(vp);
 		} else {
 			err = ENOENT;
