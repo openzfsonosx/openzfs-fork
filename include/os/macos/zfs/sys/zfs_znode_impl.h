@@ -203,6 +203,7 @@ extern int zfsfstype;
 extern void zfs_stale_pages_note(struct znode *zp, uint64_t start,
     uint64_t end);
 extern void zfs_stale_pages_drop(struct znode *zp);
+extern void zfs_znode_pages_remove(struct znode *zp);
 
 extern int zfs_znode_parent_and_name(struct znode *zp, struct znode **dzpp,
     char *buf);

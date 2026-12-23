@@ -1435,8 +1435,8 @@ zfs_rezget(znode_t *zp)
 	}
 
 	zp->z_blksz = doi.doi_data_block_size;
+	/* The file's cached pages go in zfs_resume_fs(), for every znode. */
 	if (vp != NULL) {
-		vn_pages_remove(vp, 0, 0);
 		if (zp->z_size != size)
 			vnode_pager_setsize(vp, zp->z_size);
 	}
@@ -2143,6 +2143,25 @@ zfs_stale_merge(znode_t *zp, uint64_t first, uint64_t last)
 			    MAX(last, oend));
 		}
 	} while (n != o && atomic_cas_64(&zp->z_stale, o, n) != o);
+}
+
+/*
+ * The dataset has been replaced under the mount (rollback, receive):
+ * whatever the UBC holds for this file is of the old contents. Throw it
+ * all away, dirty pages too, which must not be written into the new
+ * contents. Called from zfs_resume_fs() with the teardown lock held as
+ * writer, so nothing reads or writes the file meanwhile; page-in does
+ * not wait for that lock with busy pages (see zfs_vnop_pagein()), so
+ * there is no busy page here that waits for us. Wired pages stay.
+ */
+void
+zfs_znode_pages_remove(znode_t *zp)
+{
+	struct vnode *vp = ZTOV(zp);
+
+	if (vp == NULL || !vnode_isreg(vp) || !ubc_pages_resident(vp))
+		return;
+	(void) ubc_msync(vp, 0, ubc_getsize(vp), NULL, UBC_INVALIDATE);
 }
 
 void

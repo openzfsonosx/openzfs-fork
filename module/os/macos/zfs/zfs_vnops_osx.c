@@ -3953,7 +3953,12 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 		delay(1);
 		return (EBUSY);
 	}
-	if (zfsvfs->z_unmounted) {
+	/*
+	 * z_sa_hdl is NULL when a rollback or receive took the file away
+	 * (zfs_rezget() failed): its object number may be free now, or
+	 * belong to another file, whose data must not appear here.
+	 */
+	if (zfsvfs->z_unmounted || zp->z_sa_hdl == NULL) {
 		zfs_exit(zfsvfs, FTAG);
 		zfs_pagein_fail(upl, upl_offset, len, flags);
 		return (SET_ERROR(EIO));
