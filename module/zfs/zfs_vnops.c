@@ -1442,9 +1442,12 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 #else
 	/*
 	 * While an unmount closes the ZIL take only a znode that exists
-	 * (see zfsvfs_teardown()). EBUSY becomes EIO below.
+	 * (see zfsvfs_teardown()). ZGET_FLAG_NOWAIT: a file whose vnode is
+	 * being reclaimed gives EBUSY instead of a znode that the reclaim
+	 * frees while we use it. EBUSY becomes EIO below.
 	 */
 	error = zfs_zget_ext(zfsvfs, object, &zp, ZGET_FLAG_ASYNC |
+	    ZGET_FLAG_NOWAIT |
 	    (zfsvfs->z_zil_closing ? ZGET_FLAG_NOCREATE : 0));
 #endif
 	if (error != 0) {
