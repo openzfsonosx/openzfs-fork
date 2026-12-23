@@ -3595,12 +3595,6 @@ zfs_resume_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 		zfs_unlinked_drain(zfsvfs);
 	}
 
-	zfs_purgevfs(zfsvfs->z_parent->z_vfs, TRUE);
-
-	/* Also issue an FSEvent so Finder updates */
-	zfs_findernotify_refresh(zfsvfs->z_parent->z_vfs);
-
-
 bail:
 	/*
 	 * zfsvfs_init() may have failed after pointing z_os at an objset
@@ -3616,6 +3610,23 @@ bail:
 	/* release the VFS ops */
 	ZFS_TEARDOWN_INACTIVE_EXIT_WRITE(zfsvfs);
 	ZFS_TEARDOWN_EXIT(zfsvfs, FTAG);
+
+	if (err == 0) {
+		/*
+		 * Purge the name cache only now that the locks are released,
+		 * as zfsvfs_teardown() does before it takes them:
+		 * vnode_iterate() drops an iocount on every vnode, and when
+		 * that is a vnode's last reference XNU calls VNOP_INACTIVE
+		 * or VNOP_RECLAIM in this thread, both of which take
+		 * z_teardown_inactive_lock as reader.  No lookup that began
+		 * before the suspend is still running, so nothing entered
+		 * between the release and the purge is stale.
+		 */
+		zfs_purgevfs(zfsvfs->z_parent->z_vfs, TRUE);
+
+		/* Also issue an FSEvent so Finder updates */
+		zfs_findernotify_refresh(zfsvfs->z_parent->z_vfs);
+	}
 
 	if (err) {
 		/*
