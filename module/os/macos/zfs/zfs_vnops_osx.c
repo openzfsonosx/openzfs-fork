@@ -4860,32 +4860,31 @@ zfs_vnop_mmap(struct vnop_mmap_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
 	znode_t *zp = VTOZ(vp);
-	zfsvfs_t *zfsvfs;
-	int error = 0;
 
 	if (!zp)
 		return (ENODEV);
 
-	zfsvfs = zp->z_zfsvfs;
-
 	dprintf("+vnop_mmap: %p\n", ap->a_vp);
 
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
-		goto out;
-
-	if (!vnode_isreg(vp)) {
-		error = ENODEV;
-		goto out;
-	}
+	/*
+	 * No zfs_enter() here. The kernel can call this with the lock of
+	 * the process's address map held (macOS 27: vm_map_enter() ->
+	 * memory_object_map() -> ubc_map()). A page fault of another thread
+	 * of the process waits for that lock with a busy page of this file
+	 * in hand, and a rollback or receive waits for that page with the
+	 * teardown lock held as writer (zfs_rezget(),
+	 * zfs_znode_pages_remove()): waiting for the teardown lock here
+	 * would close the circle. Nothing below needs it.
+	 */
+	if (!vnode_isreg(vp))
+		return (ENODEV);
 
 	mutex_enter(&zp->z_lock);
 	zp->z_is_mapped = 1;
 	mutex_exit(&zp->z_lock);
 
-out:
-	zfs_exit(zfsvfs, FTAG);
 	dprintf("-vnop_mmap\n");
-	return (error);
+	return (0);
 }
 
 int
@@ -4900,33 +4899,24 @@ zfs_vnop_mnomap(struct vnop_mnomap_args *ap)
 #endif
 {
 	struct vnode *vp = ap->a_vp;
-	znode_t *zp = VTOZ(vp);
-	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
-	int error = 0;
 
 	dprintf("+vnop_mnomap: %p\n", ap->a_vp);
 
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
-		goto out;
-
-	if (!vnode_isreg(vp)) {
-		error = ENODEV;
-		goto out;
-	}
-	mutex_enter(&zp->z_lock);
 	/*
+	 * No zfs_enter() here, as in zfs_vnop_mmap(): the last unmap can
+	 * come while a rollback or receive holds the teardown lock, and
+	 * there is nothing to do under it.
+	 *
 	 * If a file as been mmaped even once, it needs to keep "z_is_mapped"
 	 * high because it will potentially keep pages in the UPL cache we need
 	 * to update on writes. We can either drop the UPL pages here, or simply
 	 * keep updating both places on zfs_write().
 	 */
-	/* zp->z_is_mapped = 0; */
-	mutex_exit(&zp->z_lock);
+	if (!vnode_isreg(vp))
+		return (ENODEV);
 
-out:
-	zfs_exit(zfsvfs, FTAG);
 	dprintf("-vnop_mnomap\n");
-	return (error);
+	return (0);
 }
 
 int
