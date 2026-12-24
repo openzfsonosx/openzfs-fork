@@ -4094,6 +4094,20 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 
 
 
+/*
+ * Page-outs that arrived with a page list made by the caller, and how
+ * many of them found the teardown lock held by a writer. With
+ * VFC_VFSVNOP_PAGEOUTV2 XNU passes no page list for a file's own pages,
+ * so both are expected to stay 0.
+ */
+uint64_t zfs_pageout_upl = 0;
+uint64_t zfs_pageout_upl_busy = 0;
+
+ZFS_MODULE_PARAM(zfs, zfs_, pageout_upl, U64, ZMOD_RD,
+	"Page-outs with a page list made by the caller");
+ZFS_MODULE_PARAM(zfs, zfs_, pageout_upl_busy, U64, ZMOD_RD,
+	"Such page-outs given back because of rollback, receive or unmount");
+
 static int
 zfs_pageout(zfsvfs_t *zfsvfs, znode_t *zp, upl_t upl, vm_offset_t upl_offset,
     offset_t off, size_t size, int flags)
@@ -4114,13 +4128,30 @@ zfs_pageout(zfsvfs_t *zfsvfs, znode_t *zp, upl_t upl, vm_offset_t upl_offset,
 		return (EINVAL);
 	}
 
-	if ((err = zfs_enter(zfsvfs, FTAG)) != 0) {
+	atomic_inc_64(&zfs_pageout_upl);
+
+	/*
+	 * The caller made the page list, so its pages are busy already.
+	 * Whoever holds the teardown lock as writer (rollback, receive,
+	 * unmount) may have to wait for a file's busy pages:
+	 * zfs_resume_fs() invalidates the pages of every file. So do not
+	 * wait for the lock here, as zfs_vnop_pagein() does not. Give the
+	 * pages back still dirty, for a later page-out.
+	 */
+	if (!ZFS_TEARDOWN_TRY_ENTER_READ(zfsvfs, FTAG)) {
+		atomic_inc_64(&zfs_pageout_upl_busy);
+		if (!(flags & UPL_NOCOMMIT))
+			ubc_upl_abort_range(upl, upl_offset, size,
+			    UPL_ABORT_FREE_ON_EMPTY);
+		return (SET_ERROR(EAGAIN));
+	}
+	if (zfsvfs->z_unmounted) {
 		if (!(flags & UPL_NOCOMMIT))
 			(void) ubc_upl_abort(upl,
 			    UPL_ABORT_DUMP_PAGES|UPL_ABORT_FREE_ON_EMPTY);
 		dprintf("ZFS: vnop_pageout: abort on z_unmounted\n");
 		zfs_exit(zfsvfs, FTAG);
-		return (EIO);
+		return (SET_ERROR(EIO));
 	}
 
 
