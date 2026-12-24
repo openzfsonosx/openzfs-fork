@@ -733,6 +733,15 @@ zfs_log_setattr(zilog_t *zilog, dmu_tx_t *tx, int txtype,
 	lr = (lr_setattr_t *)&itx->itx_lr;
 	lr->lr_foid = zp->z_id;
 	lr->lr_mask = (uint64_t)mask_applied;
+#ifdef __APPLE__
+	/*
+	 * ATTR_XVATTR is bit 63 on macOS and does not fit in mask_applied.
+	 * The optional attributes are logged below when va_mask has it, and
+	 * replay finds them only when lr_mask says so.
+	 */
+	if (vap->va_mask & ATTR_XVATTR)
+		lr->lr_mask |= ATTR_XVATTR;
+#endif
 	lr->lr_mode = (uint64_t)vap->va_mode;
 	if ((mask_applied & ATTR_UID) && IS_EPHEMERAL(vap->va_uid))
 		lr->lr_uid = fuidp->z_fuid_owner;

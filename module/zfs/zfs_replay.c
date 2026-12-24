@@ -65,7 +65,12 @@ zfs_init_vattr(vattr_t *vap, uint64_t mask, uint64_t mode,
     uint64_t uid, uint64_t gid, uint64_t rdev, uint64_t nodeid)
 {
 	memset(vap, 0, sizeof (*vap));
+#ifdef __APPLE__
+	/* va_mask is 64 bits wide on macOS, and ATTR_XVATTR is bit 63. */
+	vap->va_mask = mask;
+#else
 	vap->va_mask = (uint_t)mask;
+#endif
 	vap->va_mode = mode;
 #if defined(__FreeBSD__) || defined(__APPLE__)
 	vap->va_type = IFTOVT(mode);
