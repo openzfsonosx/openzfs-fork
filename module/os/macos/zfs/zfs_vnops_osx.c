@@ -4153,6 +4153,14 @@ zfs_pageout(zfsvfs_t *zfsvfs, znode_t *zp, upl_t upl, vm_offset_t upl_offset,
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EIO));
 	}
+	/* The file is gone (rollback, receive): see zfs_vnop_pageoutv2(). */
+	if (zp->z_sa_hdl == NULL) {
+		if (!(flags & UPL_NOCOMMIT))
+			(void) ubc_upl_abort(upl,
+			    UPL_ABORT_DUMP_PAGES|UPL_ABORT_FREE_ON_EMPTY);
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EIO));
+	}
 
 
 	/* ASSERT(zp->z_dbuf_held); */ /* field no longer present in znode. */
@@ -4547,6 +4555,19 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 		dprintf("ZPO2: zfs_enter failed\n");
 		zfsvfs = NULL;
 		error = EIO;
+		goto exit_abort;
+	}
+	/*
+	 * The test of z_sa_hdl above was made before we had the teardown
+	 * lock. A rollback or receive that held it meanwhile may have
+	 * taken the file away (zfs_rezget() failed): z_sa_hdl is NULL
+	 * then, and the object number may be free, or belong to another
+	 * file, which these pages must not be written into.
+	 * zfs_resume_fs() has thrown the pages of such a file away.
+	 */
+	if (zp->z_sa_hdl == NULL) {
+		dprintf("ZPO2: file gone\n");
+		error = SET_ERROR(EIO);
 		goto exit_abort;
 	}
     if (vfs_flags(zfsvfs->z_vfs) & MNT_RDONLY) {
