@@ -124,6 +124,11 @@ dist_man_MANS += \
 	%D%/man8/zfs-zone.8
 endif
 
+if BUILD_MACOS
+dist_man_MANS += \
+	%D%/man7/zfsprops-macos.7
+endif
+
 if PAM_ZFS_ENABLED
 dist_man_MANS += \
 	%D%/man8/pam_zfs_key.8
