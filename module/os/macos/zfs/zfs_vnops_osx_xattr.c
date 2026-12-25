@@ -850,17 +850,29 @@ zpl_xattr_dirfile(struct vnode *vp, const char *name, boolean_t plain,
  * is set with zpl_xattr_set(), which makes the value a file in the
  * xattr directory of dvp and settles its name; the rest is written to
  * that file.
+ *
+ * The source's z_xattr_lock is held as reader, inside zfs_enter(),
+ * for the whole copy, as zpl_xattr_get() holds it for the whole read
+ * of a value of any size.  Without it a setxattr on the source between
+ * two pieces gives the clone a mix of two values, or a value cut
+ * short, which no getxattr can return.
  */
 static int
 zpl_xattr_clone_large(struct vnode *svp, struct vnode *dvp,
     const char *name, void *buf, cred_t *cr)
 {
+	znode_t *szp = ITOZ(svp);
+	zfsvfs_t *zfsvfs = ZTOZSB(szp);
 	znode_t *sxzp = NULL, *dxzp = NULL;
 	struct iovec iov;
 	zfs_uio_t uio;
 	uint64_t off = 0;
 	ssize_t got;
 	int error;
+
+	if ((error = zfs_enter_verify_zp(zfsvfs, szp, FTAG)) != 0)
+		return (error);
+	rw_enter(&szp->z_xattr_lock, RW_READER);
 
 	error = zpl_xattr_dirfile(svp, name, B_TRUE, &sxzp, cr);
 	if (error != 0)
@@ -901,6 +913,8 @@ out:
 		zrele(dxzp);
 	if (sxzp != NULL)
 		zrele(sxzp);
+	rw_exit(&szp->z_xattr_lock);
+	zfs_exit(zfsvfs, FTAG);
 	return (error);
 }
 
@@ -918,7 +932,7 @@ zpl_xattr_clone(struct vnode *svp, struct vnode *dvp, cred_t *cr)
 {
 	struct iovec iov;
 	zfs_uio_t uio;
-	ssize_t lsize = 0, vsize, got;
+	ssize_t lsize = 0, got;
 	char *names = NULL, *name, *end;
 	void *buf = NULL;
 	int error, tries = 0;
@@ -948,26 +962,35 @@ again:
 	end = names + (lsize - zfs_uio_resid(&uio));
 
 	for (name = names; name < end; name += strlen(name) + 1) {
-		vsize = 0;
-		error = zpl_xattr_get(svp, name, NULL, &vsize, cr);
-		if (error == 0 && vsize > ZPL_XATTR_CLONE_BUFSIZE) {
-			error = zpl_xattr_clone_large(svp, dvp, name, buf, cr);
-		} else if (error == 0) {
+		tries = 0;
+retry:
+		/*
+		 * Read into the whole buffer, not one sized by an earlier
+		 * call: zpl_xattr_get() reads a value at once, under the
+		 * xattr lock, and fails with ERANGE only when the value is
+		 * larger than the buffer.  What was read is counted from
+		 * the buffer, because the size zpl_xattr_get() reports is
+		 * right only when the buffer is exactly the value's size.
+		 */
+		iov.iov_base = buf;
+		iov.iov_len = ZPL_XATTR_CLONE_BUFSIZE;
+		zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE,
+		    ZPL_XATTR_CLONE_BUFSIZE, 0);
+		error = zpl_xattr_get(svp, name, &uio, NULL, cr);
+		if (error == 0) {
+			got = ZPL_XATTR_CLONE_BUFSIZE - zfs_uio_resid(&uio);
 			iov.iov_base = buf;
-			iov.iov_len = vsize;
+			iov.iov_len = got;
 			zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE,
-			    vsize, 0);
-			got = vsize;
-			error = zpl_xattr_get(svp, name, &uio, &got, cr);
-			if (error == 0) {
-				iov.iov_base = buf;
-				iov.iov_len = got;
-				zfs_uio_iovec_init(&uio, &iov, 1, 0,
-				    UIO_SYSSPACE, got, 0);
-				error = zpl_xattr_set(dvp, name, &uio, 0, cr);
-				if (error < 0)
-					error = -error;
-			}
+			    got, 0);
+			error = zpl_xattr_set(dvp, name, &uio, 0, cr);
+			if (error < 0)
+				error = -error;
+		} else if (error == ERANGE) {
+			error = zpl_xattr_clone_large(svp, dvp, name, buf, cr);
+			/* Rewritten small meanwhile, now in the SA */
+			if (error == ENOENT && ++tries < 3)
+				goto retry;
 		}
 		if (error == ENOATTR || error == ENOENT)
 			error = 0;
