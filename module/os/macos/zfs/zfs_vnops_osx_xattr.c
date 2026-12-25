@@ -808,6 +808,204 @@ out:
 }
 
 /*
+ * The size of the buffer zpl_xattr_clone() copies values through.  It
+ * is larger than DXATTR_MAX_ENTRY_SIZE: a value that does not fit is
+ * therefore one that only the xattr directory can hold.
+ */
+#define	ZPL_XATTR_CLONE_BUFSIZE	(128 * 1024)
+
+/*
+ * Look up the file that holds the value of xattr `name' in the xattr
+ * directory of vp: under this platform's name first, then, if `plain'
+ * is set, under the name as given, the order zpl_xattr_get() uses.
+ */
+static int
+zpl_xattr_dirfile(struct vnode *vp, const char *name, boolean_t plain,
+    znode_t **xzpp, cred_t *cr)
+{
+	znode_t *dxzp = NULL;
+	char *pname;
+	int error;
+
+	*xzpp = NULL;
+	error = zfs_lookup(ITOZ(vp), NULL, &dxzp, LOOKUP_XATTR, cr,
+	    NULL, NULL);
+	if (error != 0)
+		return (error);
+
+	pname = kmem_asprintf("%s%s", XATTR_USER_PREFIX, name);
+	error = zfs_lookup(dxzp, plain || !zfs_xattr_compat ? pname :
+	    (char *)name, xzpp, 0, cr, NULL, NULL);
+	if (error == ENOENT && plain)
+		error = zfs_lookup(dxzp, (char *)name, xzpp, 0, cr,
+		    NULL, NULL);
+	kmem_strfree(pname);
+	zrele(dxzp);
+	return (error);
+}
+
+/*
+ * Copy a value too large for buf.  Only the xattr directory can hold
+ * it, so it is read from the file there in pieces.  The first piece
+ * is set with zpl_xattr_set(), which makes the value a file in the
+ * xattr directory of dvp and settles its name; the rest is written to
+ * that file.
+ *
+ * The source's z_xattr_lock is held as reader, inside zfs_enter(),
+ * for the whole copy, as zpl_xattr_get() holds it for the whole read
+ * of a value of any size.  Without it a setxattr on the source between
+ * two pieces gives the clone a mix of two values, or a value cut
+ * short, which no getxattr can return.
+ */
+static int
+zpl_xattr_clone_large(struct vnode *svp, struct vnode *dvp,
+    const char *name, void *buf, cred_t *cr)
+{
+	znode_t *szp = ITOZ(svp);
+	zfsvfs_t *zfsvfs = ZTOZSB(szp);
+	znode_t *sxzp = NULL, *dxzp = NULL;
+	struct iovec iov;
+	zfs_uio_t uio;
+	uint64_t off = 0;
+	ssize_t got;
+	int error;
+
+	if ((error = zfs_enter_verify_zp(zfsvfs, szp, FTAG)) != 0)
+		return (error);
+	rw_enter(&szp->z_xattr_lock, RW_READER);
+
+	error = zpl_xattr_dirfile(svp, name, B_TRUE, &sxzp, cr);
+	if (error != 0)
+		goto out;
+
+	for (;;) {
+		iov.iov_base = buf;
+		iov.iov_len = ZPL_XATTR_CLONE_BUFSIZE;
+		zfs_uio_iovec_init(&uio, &iov, 1, off, UIO_SYSSPACE,
+		    ZPL_XATTR_CLONE_BUFSIZE, 0);
+		error = zfs_read(sxzp, &uio, 0, cr);
+		if (error != 0)
+			break;
+		got = ZPL_XATTR_CLONE_BUFSIZE - zfs_uio_resid(&uio);
+		if (got == 0 && off != 0)
+			break;
+
+		iov.iov_base = buf;
+		iov.iov_len = got;
+		zfs_uio_iovec_init(&uio, &iov, 1, off, UIO_SYSSPACE, got, 0);
+		if (off == 0) {
+			error = zpl_xattr_set(dvp, name, &uio, 0, cr);
+			if (error < 0)
+				error = -error;
+			if (error == 0)
+				error = zpl_xattr_dirfile(dvp, name, B_FALSE,
+				    &dxzp, cr);
+		} else {
+			error = zfs_write(dxzp, &uio, 0, cr);
+		}
+		if (error != 0 || got < ZPL_XATTR_CLONE_BUFSIZE)
+			break;
+		off += got;
+	}
+
+out:
+	if (dxzp != NULL)
+		zrele(dxzp);
+	if (sxzp != NULL)
+		zrele(sxzp);
+	rw_exit(&szp->z_xattr_lock);
+	zfs_exit(zfsvfs, FTAG);
+	return (error);
+}
+
+/*
+ * Give dvp, the file clonefile(2) has just made, the extended
+ * attributes of svp: clonefile(2) copies them along with the data, as
+ * APFS does, and ditto, cp -c and Finder copy through it.  Only the
+ * names a listing shows are copied; the com.apple.system. names this
+ * port keeps for itself (the link hint) are not.  Values are copied as
+ * stored, so com.apple.FinderInfo is not passed through
+ * finderinfo_update().  An xattr removed while we copy is skipped.
+ */
+int
+zpl_xattr_clone(struct vnode *svp, struct vnode *dvp, cred_t *cr)
+{
+	struct iovec iov;
+	zfs_uio_t uio;
+	ssize_t lsize = 0, got;
+	char *names = NULL, *name, *end;
+	void *buf = NULL;
+	int error, tries = 0;
+
+again:
+	iov.iov_base = NULL;
+	iov.iov_len = 0;
+	zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE, 0, 0);
+	error = zpl_xattr_list(svp, &uio, &lsize, cr);
+	if (error != 0 || lsize == 0)
+		return (error);
+
+	names = kmem_alloc(lsize, KM_SLEEP);
+	iov.iov_base = names;
+	iov.iov_len = lsize;
+	zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE, lsize, 0);
+	error = zpl_xattr_list(svp, &uio, NULL, cr);
+	if (error == ERANGE && ++tries < 3) {
+		/* An xattr was added meanwhile */
+		kmem_free(names, lsize);
+		goto again;
+	}
+	if (error != 0)
+		goto out;
+
+	buf = vmem_alloc(ZPL_XATTR_CLONE_BUFSIZE, KM_SLEEP);
+	end = names + (lsize - zfs_uio_resid(&uio));
+
+	for (name = names; name < end; name += strlen(name) + 1) {
+		tries = 0;
+retry:
+		/*
+		 * Read into the whole buffer, not one sized by an earlier
+		 * call: zpl_xattr_get() reads a value at once, under the
+		 * xattr lock, and fails with ERANGE only when the value is
+		 * larger than the buffer.  What was read is counted from
+		 * the buffer, because the size zpl_xattr_get() reports is
+		 * right only when the buffer is exactly the value's size.
+		 */
+		iov.iov_base = buf;
+		iov.iov_len = ZPL_XATTR_CLONE_BUFSIZE;
+		zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE,
+		    ZPL_XATTR_CLONE_BUFSIZE, 0);
+		error = zpl_xattr_get(svp, name, &uio, NULL, cr);
+		if (error == 0) {
+			got = ZPL_XATTR_CLONE_BUFSIZE - zfs_uio_resid(&uio);
+			iov.iov_base = buf;
+			iov.iov_len = got;
+			zfs_uio_iovec_init(&uio, &iov, 1, 0, UIO_SYSSPACE,
+			    got, 0);
+			error = zpl_xattr_set(dvp, name, &uio, 0, cr);
+			if (error < 0)
+				error = -error;
+		} else if (error == ERANGE) {
+			error = zpl_xattr_clone_large(svp, dvp, name, buf, cr);
+			/* Rewritten small meanwhile, now in the SA */
+			if (error == ENOENT && ++tries < 3)
+				goto retry;
+		}
+		if (error == ENOATTR || error == ENOENT)
+			error = 0;
+		if (error != 0)
+			break;
+	}
+
+out:
+	if (buf != NULL)
+		vmem_free(buf, ZPL_XATTR_CLONE_BUFSIZE);
+	kmem_free(names, lsize);
+	return (error);
+}
+
+/*
  * The directories of a hard-linked file: a per-file hint.
  *
  * ZFS stores one parent directory per file.  For a regular file that

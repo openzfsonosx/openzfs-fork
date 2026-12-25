@@ -296,6 +296,8 @@ extern int zpl_xattr_get(struct vnode *ip, const char *name,
 extern int zpl_xattr_set(struct vnode *ip, const char *name,
     zfs_uio_t *uio, int flags, cred_t *cr);
 extern const char *zpl_xattr_prefixname(const char *name);
+extern int zpl_xattr_clone(struct vnode *svp, struct vnode *dvp,
+    cred_t *cr);
 
 extern void zfs_findernotify_refresh(struct mount *mp);
 extern void zfs_purgevfs(struct mount *mp, boolean_t reload);
