@@ -429,6 +429,16 @@ zfs_zrele_async(znode_t *zp)
 		return;
 	}
 
+	/*
+	 * A removed file is freed when its vnode is reclaimed.  A vnode
+	 * that only ever had iocounts (an xattr file, a znode from
+	 * zfs_zget()) gets no VNOP_INACTIVE when the last one is dropped
+	 * and would stay in the cache with its object allocated, so mark
+	 * it: it is reclaimed when the last reference goes.
+	 */
+	if (zp->z_unlinked)
+		(void) vnode_recycle(vp);
+
 	/* If iocount > 1, AND, vp is set (not async_get) */
 	if (vnode_iocount(vp) > 1) {
 		VN_RELE(vp);
