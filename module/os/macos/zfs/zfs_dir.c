@@ -521,7 +521,13 @@ zfs_unlinked_drain_task(void *arg)
 		 * of this znode by checking the return value of
 		 * dmu_objset_zfs_unmounting() in dmu_free_long_range()
 		 * when an unmount is requested.
+		 *
+		 * The vnode has only the iocount of zfs_zget(), so
+		 * VNOP_INACTIVE is not called for it: mark it, or it stays
+		 * in the cache and the object is not freed.
 		 */
+		if (ZTOV(zp) != NULL)
+			(void) vnode_recycle(ZTOV(zp));
 		zrele(zp);
 		ASSERT3B(zfsvfs->z_unmounted, ==, B_FALSE);
 	}
