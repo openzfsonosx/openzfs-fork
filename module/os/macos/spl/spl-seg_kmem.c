@@ -275,6 +275,7 @@ segkmem_free(vmem_t *vmp, const void *inaddr, size_t size)
 #define	ABD_DATA_MIN_IMPORT	(2 * 32 * 1024)	/* bigger => fewer kallocs */
 
 extern vmem_t *spl_heap_arena;
+extern boolean_t spl_xnu_alloc_would_wait(int);
 
 /*
  * we have kstats for these even if the mechanism is compiled out.
@@ -354,6 +355,9 @@ abd_data_import(vmem_t *vmp, size_t size, int vmflag)
 		if ((vmflag & (VM_NOSLEEP | VM_ABORT)) != 0 && oom) {
 			return (NULL);
 		}
+
+		if (spl_xnu_alloc_would_wait(vmflag))
+			return (NULL);
 
 		abd_data_throttle(size, vmflag);
 

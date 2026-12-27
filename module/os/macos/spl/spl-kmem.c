@@ -798,6 +798,7 @@ extern uint64_t spl_vmem_conditional_alloc_deny;
 extern uint64_t spl_vmem_conditional_alloc_deny_bytes;
 
 extern uint64_t spl_xat_pressured;
+extern uint64_t spl_xnu_nosleep_refused;
 extern uint64_t spl_xat_lastalloc;
 extern uint64_t spl_xat_lastfree;
 extern uint64_t spl_xat_sleep;
@@ -886,6 +887,7 @@ typedef struct spl_stats {
 	kstat_named_t spl_vmem_conditional_alloc_deny_bytes;
 
 	kstat_named_t spl_xat_pressured;
+	kstat_named_t spl_xnu_nosleep_refused;
 	kstat_named_t spl_xat_lastalloc;
 	kstat_named_t spl_xat_lastfree;
 	kstat_named_t spl_xat_sleep;
@@ -994,6 +996,7 @@ static spl_stats_t spl_stats = {
 	{"vmem_conditional_alloc_deny_bytes", KSTAT_DATA_UINT64},
 
 	{"spl_xat_pressured", KSTAT_DATA_UINT64},
+	{"spl_xnu_nosleep_refused", KSTAT_DATA_UINT64},
 	{"spl_xat_lastalloc", KSTAT_DATA_UINT64},
 	{"spl_xat_lastfree", KSTAT_DATA_UINT64},
 	{"spl_xat_sleep", KSTAT_DATA_UINT64},
@@ -6314,6 +6317,8 @@ spl_kstat_update(kstat_t *ksp, int rw)
 		    spl_vmem_conditional_alloc_deny_bytes;
 
 		ks->spl_xat_pressured.value.ui64 = spl_xat_pressured;
+		ks->spl_xnu_nosleep_refused.value.ui64 =
+		    spl_xnu_nosleep_refused;
 		ks->spl_xat_lastalloc.value.ui64 = spl_xat_lastalloc;
 		ks->spl_xat_lastfree.value.ui64 = spl_xat_lastfree;
 		ks->spl_xat_sleep.value.ui64 = spl_xat_sleep;

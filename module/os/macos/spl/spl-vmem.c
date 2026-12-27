@@ -332,6 +332,9 @@ static vmem_t *spl_default_arena_parent; // dummy arena as a placeholder
 #define	VMEM_BUCKET_HIBIT 24
 static vmem_t *vmem_bucket_arena[VMEM_BUCKETS];
 vmem_t *spl_heap_arena;
+extern kern_return_t mach_vm_pressure_monitor(boolean_t, unsigned int,
+    unsigned int *, unsigned int *);
+
 static void *spl_heap_arena_initial_alloc;
 static size_t spl_heap_arena_initial_alloc_size = 0;
 #define	NUMBER_OF_ARENAS_IN_VMEM_INIT 21
@@ -1834,7 +1837,8 @@ vmem_alloc_update_lowest_cb(thread_call_param_t param0,
 	cbp->r_alloc = wrapped_vmem_alloc_impl(vmp,
 	    cbp->size, cbp->vmflag);
 
-	ASSERT3P(cbp->r_alloc, !=, NULL);
+	ASSERT(cbp->r_alloc != NULL ||
+	    (cbp->vmflag & (VM_NOSLEEP | VM_ABORT)) != 0);
 
 	/* indicate that we are done and wait for our caller */
 	cbp->c_done = B_TRUE;
@@ -2034,7 +2038,8 @@ vmem_alloc_in_worker_thread(vmem_t *vmp, size_t size, int vmflag)
 		VERIFY(mutex_owned(&vmp->vm_stack_lock));
 	}
 
-	ASSERT3P(vmp->vm_cb.r_alloc, !=, NULL);
+	ASSERT(vmp->vm_cb.r_alloc != NULL ||
+	    (vmflag & (VM_NOSLEEP | VM_ABORT)) != 0);
 
 	/*
 	 * save this where it can't be stomped by
@@ -2803,11 +2808,39 @@ vmem_bucket_wake_all_waiters(void)
 	mutex_exit(&spl_heap_arena->vm_lock);
 }
 
+/*
+ * IOMallocAligned() and IOMallocData() have no "don't wait" flag: when XNU is
+ * out of free pages they sleep in VM_PAGE_WAIT() until some turn up.  Callers
+ * who said VM_NOSLEEP may be the ones who have to free those pages (kmem
+ * allocates empty magazines that way in order to free buffers), so fail them
+ * here while XNU wants pages, rather than let them wait.  XNU can still run
+ * out between this check and the allocation, so this makes such a wait
+ * unlikely, not impossible.
+ */
+uint64_t spl_xnu_nosleep_refused = 0;
+
+boolean_t
+spl_xnu_alloc_would_wait(int vmflag)
+{
+	unsigned int reclaimed = 0, wanted = 0;
+
+	if ((vmflag & (VM_NOSLEEP | VM_ABORT)) == 0 || (vmflag & VM_PANIC))
+		return (B_FALSE);
+	if (mach_vm_pressure_monitor(FALSE, 0, &reclaimed, &wanted) !=
+	    KERN_SUCCESS || wanted == 0)
+		return (B_FALSE);
+	atomic_inc_64(&spl_xnu_nosleep_refused);
+	return (B_TRUE);
+}
+
 static void *
 xnu_alloc_throttled(vmem_t *bvmp, size_t size, int vmflag)
 {
 	static volatile _Atomic uint64_t fail_at = 0;
 	static volatile _Atomic int16_t success_ct = 0;
+
+	if (spl_xnu_alloc_would_wait(vmflag))
+		return (NULL);
 
 	void *p =  spl_vmem_malloc_unconditionally_unlocked(size);
 
@@ -3442,6 +3475,9 @@ static inline void *
 spl_vmem_default_alloc(vmem_t *vmp, size_t size, int vmflags)
 {
 	extern void *osif_malloc(uint64_t);
+
+	if (spl_xnu_alloc_would_wait(vmflags))
+		return (NULL);
 	return (osif_malloc(size));
 }
 
