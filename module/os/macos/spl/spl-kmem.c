@@ -3234,8 +3234,9 @@ static void
 kmem_reap_done(void *flag)
 {
 	kmem_reap_done_time = gethrtime();
-	(void) bsd_timeout(kmem_reap_timeout, flag,
-	    &kmem_reap_pressure_interval);
+	if (!shutting_down)
+		(void) bsd_timeout(kmem_reap_timeout, flag,
+		    &kmem_reap_pressure_interval);
 }
 
 static void
@@ -3749,7 +3750,8 @@ static void kmem_update(void *);
 static void
 kmem_update_timeout(void *dummy)
 {
-	(void) bsd_timeout(kmem_update, dummy, &kmem_reap_interval);
+	if (!shutting_down)
+		(void) bsd_timeout(kmem_update, dummy, &kmem_reap_interval);
 }
 
 static void
@@ -6739,6 +6741,15 @@ spl_kmem_thread_fini(void)
 	bsd_untimeout(kmem_reap_timeout, &kmem_reaping_idspace);
 
 	taskq_wait(kmem_taskq);
+
+	/*
+	 * A task that was already past its shutting_down check may have
+	 * started a timeout after we cancelled them.  Nothing on the taskq
+	 * can do so now.
+	 */
+	bsd_untimeout(kmem_update,  0);
+	bsd_untimeout(kmem_reap_timeout, &kmem_reaping);
+	bsd_untimeout(kmem_reap_timeout, &kmem_reaping_idspace);
 
 	taskq_destroy(kmem_taskq);
 	kmem_taskq = 0;
