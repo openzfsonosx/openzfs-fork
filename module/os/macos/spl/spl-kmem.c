@@ -345,6 +345,17 @@ static uint32_t kmem_reaping_idspace;
  * kmem tunables
  */
 static struct timespec kmem_reap_interval = {15, 0};
+/* The shortest time between reaps while XNU reports memory pressure. */
+static struct timespec kmem_reap_pressure_interval = {1, 0};
+static hrtime_t kmem_reap_done_time;
+
+/* Does XNU say that the whole system is short of memory? */
+static inline boolean_t
+kmem_xnu_pressure(void)
+{
+	return (spl_vm_pressure_level > 0 &&
+	    spl_vm_pressure_level != MAGIC_PRESSURE_UNAVAILABLE);
+}
 /*
  * Every kmem_reap_interval, return idle depot magazines even if there is no
  * memory pressure. (0 == disabled).  Idle means they have been out of the
@@ -3179,6 +3190,13 @@ kmem_cache_reap(kmem_cache_t *cp)
 		}
 	}
 
+	/*
+	 * When the whole system is short, the depot's working set is worth
+	 * more to XNU than to us.  This runs on kmem_taskq under
+	 * kmem_reaping, like every other reap.
+	 */
+	if (kmem_xnu_pressure())
+		kmem_depot_ws_zero(cp);
 	kmem_depot_ws_reap(cp);
 
 	if (cp->cache_defrag != NULL && !kmem_move_noreap) {
@@ -3191,6 +3209,19 @@ kmem_reap_timeout(void *flag_arg)
 {
 	uint32_t *flag = (uint32_t *)flag_arg;
 
+	/*
+	 * Checked every second, so that pressure arriving just after a reap
+	 * doesn't have to wait out the whole of kmem_reap_interval.  Don't
+	 * start another timeout once we're unloading: it could outlive us.
+	 */
+	if (!shutting_down && !kmem_xnu_pressure() &&
+	    gethrtime() - kmem_reap_done_time <
+	    SEC2NSEC(kmem_reap_interval.tv_sec)) {
+		(void) bsd_timeout(kmem_reap_timeout, flag,
+		    &kmem_reap_pressure_interval);
+		return;
+	}
+
 	ASSERT(flag == &kmem_reaping || flag == &kmem_reaping_idspace);
 	__atomic_store_n(flag, 0, __ATOMIC_RELEASE);
 	ASSERT3U(*flag, ==, 0);
@@ -3199,7 +3230,9 @@ kmem_reap_timeout(void *flag_arg)
 static void
 kmem_reap_done(void *flag)
 {
-	(void) bsd_timeout(kmem_reap_timeout, flag, &kmem_reap_interval);
+	kmem_reap_done_time = gethrtime();
+	(void) bsd_timeout(kmem_reap_timeout, flag,
+	    &kmem_reap_pressure_interval);
 }
 
 static void
@@ -3219,7 +3252,8 @@ kmem_reap_start(void *flag)
 	 * We use taskq_dispatch() to schedule a timeout to clear
 	 * the flag so that kmem_reap() becomes self-throttling:
 	 * we won't reap again until the current reap completes *and*
-	 * at least kmem_reap_interval ticks have elapsed.
+	 * at least kmem_reap_interval has elapsed, or, while XNU reports
+	 * memory pressure, kmem_reap_pressure_interval.
 	 */
 	if (!taskq_dispatch(kmem_taskq, kmem_reap_done, flag, TQ_NOSLEEP))
 		kmem_reap_done(flag);
