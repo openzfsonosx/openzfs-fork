@@ -1,0 +1,7 @@
+#!/bin/bash
+# The default pool cache file is /etc/zfs/zpool.cache (ZPOOL_CACHE), but
+# the package installs its configuration under /usr/local/etc/zfs.  Without
+# the directory every cache file write fails and is retried forever.
+# $3 is the target volume.
+
+mkdir -p -m 755 "${3%/}/private/etc/zfs"
