@@ -3248,6 +3248,10 @@ zfs_rename(znode_t *sdzp, char *snm, znode_t *tdzp, char *tnm,
 
 	if ((error = zfs_enter_verify_zp(zfsvfs, sdzp, FTAG)) != 0)
 		return (error);
+	if ((error = zfs_verify_zp(tdzp)) != 0) {
+		zfs_exit(zfsvfs, FTAG);
+		return (error);
+	}
 	zilog = zfsvfs->z_log;
 
 	/*
@@ -3476,6 +3480,10 @@ top:
 			if ((error = zfs_enter_verify_zp(zfsvfs, sdzp,
 			    FTAG)) != 0)
 				return (error);
+			if ((error = zfs_verify_zp(tdzp)) != 0) {
+				zfs_exit(zfsvfs, FTAG);
+				return (error);
+			}
 			/* A rollback may have replaced it. */
 			zilog = zfsvfs->z_log;
 			goto top;
@@ -3610,6 +3618,10 @@ top:
 			if ((error = zfs_enter_verify_zp(zfsvfs, sdzp,
 			    FTAG)) != 0)
 				return (error);
+			if ((error = zfs_verify_zp(tdzp)) != 0) {
+				zfs_exit(zfsvfs, FTAG);
+				return (error);
+			}
 			/* A rollback may have replaced it. */
 			zilog = zfsvfs->z_log;
 			goto top;
@@ -4189,6 +4201,10 @@ top:
 			if ((error = zfs_enter_verify_zp(zfsvfs, tdzp,
 			    FTAG)) != 0)
 				return (error);
+			if ((error = zfs_verify_zp(szp)) != 0) {
+				zfs_exit(zfsvfs, FTAG);
+				return (error);
+			}
 			/* A rollback may have replaced it. */
 			zilog = zfsvfs->z_log;
 			goto top;
