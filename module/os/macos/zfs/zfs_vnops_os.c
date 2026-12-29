@@ -712,6 +712,9 @@ top:
 						zfs_acl_ids_free(&acl_ids);
 					return (error);
 				}
+				/* A rollback may have replaced these. */
+				os = zfsvfs->z_os;
+				zilog = zfsvfs->z_log;
 				goto top;
 			}
 			zfs_acl_ids_free(&acl_ids);
@@ -1281,6 +1284,8 @@ top:
 				zfs_acl_ids_free(&acl_ids);
 				return (error);
 			}
+			/* A rollback may have replaced it. */
+			zilog = zfsvfs->z_log;
 			goto top;
 		}
 		zfs_acl_ids_free(&acl_ids);
@@ -1458,6 +1463,8 @@ top:
 			if ((error = zfs_enter_verify_zp(zfsvfs, dzp,
 			    FTAG)) != 0)
 				return (error);
+			/* A rollback may have replaced it. */
+			zilog = zfsvfs->z_log;
 			goto top;
 		}
 		dmu_tx_abort(tx);
@@ -3469,6 +3476,8 @@ top:
 			if ((error = zfs_enter_verify_zp(zfsvfs, sdzp,
 			    FTAG)) != 0)
 				return (error);
+			/* A rollback may have replaced it. */
+			zilog = zfsvfs->z_log;
 			goto top;
 		}
 		if (error != 0)
@@ -3601,6 +3610,8 @@ top:
 			if ((error = zfs_enter_verify_zp(zfsvfs, sdzp,
 			    FTAG)) != 0)
 				return (error);
+			/* A rollback may have replaced it. */
+			zilog = zfsvfs->z_log;
 			goto top;
 		}
 		dmu_tx_abort(tx);
@@ -3862,6 +3873,8 @@ top:
 				zfs_acl_ids_free(&acl_ids);
 				return (error);
 			}
+			/* A rollback may have replaced it. */
+			zilog = zfsvfs->z_log;
 			goto top;
 		}
 		zfs_acl_ids_free(&acl_ids);
@@ -4176,6 +4189,8 @@ top:
 			if ((error = zfs_enter_verify_zp(zfsvfs, tdzp,
 			    FTAG)) != 0)
 				return (error);
+			/* A rollback may have replaced it. */
+			zilog = zfsvfs->z_log;
 			goto top;
 		}
 		dmu_tx_abort(tx);
