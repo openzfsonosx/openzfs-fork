@@ -2064,6 +2064,8 @@ typedef enum {
 #define	ZFS_FIND_ZAPCURSOR	"find_zapcursor"
 #define	ZFS_FIND_MAXOBJS	"find_maxobjs"
 #define	ZFS_FIND_MAXMATCH	"find_maxmatch"
+#define	ZFS_FIND_ENDOBJ		"find_endobj"
+#define	ZFS_FIND_MAXOBJ		"find_maxobj"
 #define	ZFS_FIND_DIROBJ		"find_dirobj"
 #define	ZFS_FIND_OBJ		"find_obj"
 #define	ZFS_FIND_TYPE		"find_type"

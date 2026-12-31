@@ -4994,10 +4994,13 @@ zfs_ioc_ddt_prune(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
  * A call stops after find_maxobjs objects or find_maxmatch matches,
  * whichever comes first, so that no call runs for long, and returns a
  * cursor to continue from.  Stopping inside a directory also returns
- * that directory's serialized ZAP cursor.  The walk is not a snapshot of
- * a live filesystem: entries created, removed or renamed meanwhile may
- * or may not be reported, as with find(1).  Use a snapshot for a
- * consistent result.
+ * that directory's serialized ZAP cursor.  find_endobj limits the walk
+ * to objects below it, and find_maxobj reports where objects end, so
+ * that a caller can split the range and run calls in parallel.
+ *
+ * The walk is not a snapshot of a live filesystem: entries created,
+ * removed or renamed meanwhile may or may not be reported, as with
+ * find(1).  Use a snapshot for a consistent result.
  *
  * Pattern and names are normalized as the dataset's "normalization"
  * property says, and with find_flags ZFS_FIND_CASEFOLD also folded to
@@ -5010,6 +5013,7 @@ zfs_ioc_ddt_prune(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
  *     (optional) "find_zapcursor" -> uint64_t, likewise
  *     (optional) "find_maxobjs" -> uint64_t, objects to look at
  *     (optional) "find_maxmatch" -> uint64_t, matches to return
+ *     (optional) "find_endobj" -> uint64_t, stop before this object
  * }
  *
  * outnvl: {
@@ -5018,6 +5022,7 @@ zfs_ioc_ddt_prune(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
  *     "find_type" -> uint8_t array, each match's DT_* type
  *     "find_name" -> string array, each match's name
  *     "find_scanned" -> uint64_t, objects looked at in this call
+ *     "find_maxobj" -> uint64_t, all object numbers are below this
  *     (unless done) "find_cursor" -> uint64_t
  *     (when stopped in a directory) "find_zapcursor" -> uint64_t
  * }
@@ -5029,6 +5034,7 @@ static const zfs_ioc_key_t zfs_keys_find[] = {
 	{ZFS_FIND_ZAPCURSOR,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{ZFS_FIND_MAXOBJS,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{ZFS_FIND_MAXMATCH,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{ZFS_FIND_ENDOBJ,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 };
 
 #define	ZFS_FIND_MAXOBJS_DEFAULT	(64 * 1024)
@@ -5061,6 +5067,8 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 	const char *pattern = fnvlist_lookup_string(innvl, ZFS_FIND_PATTERN);
 	const char *pat;
 	uint64_t flags = 0, obj = 0, zcur = 0, norm = 0;
+	uint64_t endobj = UINT64_MAX, maxobj;
+	dnode_t *mdn;
 	uint64_t maxobjs = ZFS_FIND_MAXOBJS_DEFAULT;
 	uint64_t maxmatch = ZFS_FIND_MAXMATCH_DEFAULT;
 	uint64_t n = 0, scanned = 0, *dirobjs, *objs;
@@ -5076,6 +5084,7 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_ZAPCURSOR, &zcur);
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_MAXOBJS, &maxobjs);
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_MAXMATCH, &maxmatch);
+	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_ENDOBJ, &endobj);
 	if ((flags & ~ZFS_FIND_CASEFOLD) != 0 ||
 	    strlen(pattern) >= ZAP_MAXNAMELEN_NEW)
 		return (SET_ERROR(EINVAL));
@@ -5088,6 +5097,12 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 		dmu_objset_rele_flags(os, B_TRUE, FTAG);
 		return (SET_ERROR(EINVAL));
 	}
+
+	/* every object lives in the meta-dnode's blocks */
+	mdn = DMU_META_DNODE(os);
+	rw_enter(&mdn->dn_struct_rwlock, RW_READER);
+	maxobj = (mdn->dn_maxblkid + 1) * (mdn->dn_datablksz >> DNODE_SHIFT);
+	rw_exit(&mdn->dn_struct_rwlock);
 
 	(void) zfs_get_zplprop(os, ZFS_PROP_NORMALIZE, &norm);
 	normflags = (int)norm;
@@ -5110,6 +5125,10 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 		dmu_object_info_t doi;
 		zap_cursor_t zc;
 
+		if (obj >= endobj) {
+			done = B_TRUE;
+			break;
+		}
 		if (scanned >= maxobjs || n >= maxmatch)
 			break;
 		if ((scanned & 1023) == 1023 && issig()) {
@@ -5166,6 +5185,7 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 		fnvlist_add_string_array(outnvl, ZFS_FIND_NAME,
 		    (const char * const *)names, n);
 		fnvlist_add_uint64(outnvl, ZFS_FIND_SCANNED, scanned);
+		fnvlist_add_uint64(outnvl, ZFS_FIND_MAXOBJ, maxobj);
 		if (!done)
 			fnvlist_add_uint64(outnvl, ZFS_FIND_CURSOR, obj);
 		if (stopped_in_dir)
