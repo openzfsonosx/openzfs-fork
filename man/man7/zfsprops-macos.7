@@ -28,7 +28,7 @@
 .\" Copyright 2019 Joyent, Inc.
 .\" Copyright (c) 2019, Kjeld Schouten-Lebbing
 .\"
-.Dd December 18, 2026
+.Dd December 25, 2026
 .Dt ZFSPROPS-MACOS 7
 .Os
 .
@@ -38,7 +38,7 @@
 .
 .Sh DESCRIPTION
 These properties are like the native properties described in
-.Xr zfsprops 8
+.Xr zfsprops 7
 but they are specific to macOS.
 .Pp
 The following native properties can be used to change the behavior of a ZFS
@@ -54,7 +54,7 @@ that the mount point should not be visible via the GUI (i.e., appear
 on the Desktop as a separate volume).  Setting it to off will result
 in Spotlight being unavailable for the specified mount point.
 The default value is
-.Sy off .
+.Sy on .
 .It Xo
 .Sy com.apple.ignoreowner Ns = Ns Sy on Ns | Ns Sy off
 .Xc
