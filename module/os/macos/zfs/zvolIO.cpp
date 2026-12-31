@@ -677,7 +677,12 @@ org_openzfsonosx_zfs_zvol_device::doAsyncReadWrite(
 	(completion->action)(completion->target, completion->parameter,
 	    status, transferred);
 
-	return (status);
+	/*
+	 * The completion has reported the status. An error returned here
+	 * means that the request was not started, and IOBlockStorageDriver
+	 * would then complete it a second time, after it was freed.
+	 */
+	return (kIOReturnSuccess);
 }
 
 IOReturn
