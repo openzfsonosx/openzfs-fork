@@ -671,7 +671,12 @@ extern "C" {
 #error "Both _ILP32 and _LP64 are defined"
 #endif
 
+/* Apple Silicon has 128-byte cache lines, Intel 64-byte */
+#if defined(__aarch64__)
+#define	____cacheline_aligned	__attribute__((aligned(128)))
+#else
 #define	____cacheline_aligned	__attribute__((aligned(64)))
+#endif
 
 #ifdef	__cplusplus
 }
