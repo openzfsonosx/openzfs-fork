@@ -4094,6 +4094,20 @@ zfs_vnop_pagein(struct vnop_pagein_args *ap)
 
 
 
+/*
+ * Page-outs that arrived with a page list made by the caller, and how
+ * many of them found the teardown lock held by a writer. With
+ * VFC_VFSVNOP_PAGEOUTV2 XNU passes no page list for a file's own pages,
+ * so both are expected to stay 0.
+ */
+uint64_t zfs_pageout_upl = 0;
+uint64_t zfs_pageout_upl_busy = 0;
+
+ZFS_MODULE_PARAM(zfs, zfs_, pageout_upl, U64, ZMOD_RD,
+	"Page-outs with a page list made by the caller");
+ZFS_MODULE_PARAM(zfs, zfs_, pageout_upl_busy, U64, ZMOD_RD,
+	"Such page-outs given back because of rollback, receive or unmount");
+
 static int
 zfs_pageout(zfsvfs_t *zfsvfs, znode_t *zp, upl_t upl, vm_offset_t upl_offset,
     offset_t off, size_t size, int flags)
@@ -4114,13 +4128,38 @@ zfs_pageout(zfsvfs_t *zfsvfs, znode_t *zp, upl_t upl, vm_offset_t upl_offset,
 		return (EINVAL);
 	}
 
-	if ((err = zfs_enter(zfsvfs, FTAG)) != 0) {
+	atomic_inc_64(&zfs_pageout_upl);
+
+	/*
+	 * The caller made the page list, so its pages are busy already.
+	 * Whoever holds the teardown lock as writer (rollback, receive,
+	 * unmount) may have to wait for a file's busy pages:
+	 * zfs_resume_fs() invalidates the pages of every file. So do not
+	 * wait for the lock here, as zfs_vnop_pagein() does not. Give the
+	 * pages back still dirty, for a later page-out.
+	 */
+	if (!ZFS_TEARDOWN_TRY_ENTER_READ(zfsvfs, FTAG)) {
+		atomic_inc_64(&zfs_pageout_upl_busy);
+		if (!(flags & UPL_NOCOMMIT))
+			ubc_upl_abort_range(upl, upl_offset, size,
+			    UPL_ABORT_FREE_ON_EMPTY);
+		return (SET_ERROR(EAGAIN));
+	}
+	if (zfsvfs->z_unmounted) {
 		if (!(flags & UPL_NOCOMMIT))
 			(void) ubc_upl_abort(upl,
 			    UPL_ABORT_DUMP_PAGES|UPL_ABORT_FREE_ON_EMPTY);
 		dprintf("ZFS: vnop_pageout: abort on z_unmounted\n");
 		zfs_exit(zfsvfs, FTAG);
-		return (EIO);
+		return (SET_ERROR(EIO));
+	}
+	/* The file is gone (rollback, receive): see zfs_vnop_pageoutv2(). */
+	if (zp->z_sa_hdl == NULL) {
+		if (!(flags & UPL_NOCOMMIT))
+			(void) ubc_upl_abort(upl,
+			    UPL_ABORT_DUMP_PAGES|UPL_ABORT_FREE_ON_EMPTY);
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EIO));
 	}
 
 
@@ -4518,6 +4557,19 @@ zfs_vnop_pageoutv2(struct vnop_pageout_args *ap)
 		error = EIO;
 		goto exit_abort;
 	}
+	/*
+	 * The test of z_sa_hdl above was made before we had the teardown
+	 * lock. A rollback or receive that held it meanwhile may have
+	 * taken the file away (zfs_rezget() failed): z_sa_hdl is NULL
+	 * then, and the object number may be free, or belong to another
+	 * file, which these pages must not be written into.
+	 * zfs_resume_fs() has thrown the pages of such a file away.
+	 */
+	if (zp->z_sa_hdl == NULL) {
+		dprintf("ZPO2: file gone\n");
+		error = SET_ERROR(EIO);
+		goto exit_abort;
+	}
     if (vfs_flags(zfsvfs->z_vfs) & MNT_RDONLY) {
 		dprintf("ZPO2: readonly\n");
 		error = EROFS;
@@ -4808,32 +4860,31 @@ zfs_vnop_mmap(struct vnop_mmap_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
 	znode_t *zp = VTOZ(vp);
-	zfsvfs_t *zfsvfs;
-	int error = 0;
 
 	if (!zp)
 		return (ENODEV);
 
-	zfsvfs = zp->z_zfsvfs;
-
 	dprintf("+vnop_mmap: %p\n", ap->a_vp);
 
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
-		goto out;
-
-	if (!vnode_isreg(vp)) {
-		error = ENODEV;
-		goto out;
-	}
+	/*
+	 * No zfs_enter() here. The kernel can call this with the lock of
+	 * the process's address map held (macOS 27: vm_map_enter() ->
+	 * memory_object_map() -> ubc_map()). A page fault of another thread
+	 * of the process waits for that lock with a busy page of this file
+	 * in hand, and a rollback or receive waits for that page with the
+	 * teardown lock held as writer (zfs_rezget(),
+	 * zfs_znode_pages_remove()): waiting for the teardown lock here
+	 * would close the circle. Nothing below needs it.
+	 */
+	if (!vnode_isreg(vp))
+		return (ENODEV);
 
 	mutex_enter(&zp->z_lock);
 	zp->z_is_mapped = 1;
 	mutex_exit(&zp->z_lock);
 
-out:
-	zfs_exit(zfsvfs, FTAG);
 	dprintf("-vnop_mmap\n");
-	return (error);
+	return (0);
 }
 
 int
@@ -4848,33 +4899,24 @@ zfs_vnop_mnomap(struct vnop_mnomap_args *ap)
 #endif
 {
 	struct vnode *vp = ap->a_vp;
-	znode_t *zp = VTOZ(vp);
-	zfsvfs_t *zfsvfs = zp->z_zfsvfs;
-	int error = 0;
 
 	dprintf("+vnop_mnomap: %p\n", ap->a_vp);
 
-	if ((error = zfs_enter(zfsvfs, FTAG)) != 0)
-		goto out;
-
-	if (!vnode_isreg(vp)) {
-		error = ENODEV;
-		goto out;
-	}
-	mutex_enter(&zp->z_lock);
 	/*
+	 * No zfs_enter() here, as in zfs_vnop_mmap(): the last unmap can
+	 * come while a rollback or receive holds the teardown lock, and
+	 * there is nothing to do under it.
+	 *
 	 * If a file as been mmaped even once, it needs to keep "z_is_mapped"
 	 * high because it will potentially keep pages in the UPL cache we need
 	 * to update on writes. We can either drop the UPL pages here, or simply
 	 * keep updating both places on zfs_write().
 	 */
-	/* zp->z_is_mapped = 0; */
-	mutex_exit(&zp->z_lock);
+	if (!vnode_isreg(vp))
+		return (ENODEV);
 
-out:
-	zfs_exit(zfsvfs, FTAG);
 	dprintf("-vnop_mnomap\n");
-	return (error);
+	return (0);
 }
 
 int
