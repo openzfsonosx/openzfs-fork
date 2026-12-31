@@ -82,6 +82,18 @@ static uint16_t spl_cpuid_slot[CPUID_NKEYS];	/* id + 1, or FREE/BUSY */
 static uint32_t spl_cpuid_next = 0;		/* first-sight mode */
 static int spl_cpuid_from_dt = 0;		/* table is authoritative */
 
+/*
+ * getcpuid() runs on nearly every aggsum_add() and kmem cache call, so
+ * the CPU count it checks gets a 128-byte (Apple Silicon) cache line
+ * of its own.  max_ncpus itself shares a line with zfs_active_mutex,
+ * which every mutex_init() and mutex_destroy() writes: reading it
+ * there was about 7% of kernel time in a 4-thread zfs find.
+ */
+static struct {
+	uint32_t	ncpus;
+	uint8_t		pad[124];
+} spl_cpuid_ro __attribute__((aligned(128), used));
+
 extern int spl_cpuid_dt_walk(void);
 
 static inline int
@@ -144,7 +156,10 @@ spl_cpuid_dt_add(uint32_t reg, uint32_t cpu_id, char cluster_type)
 void
 spl_cpuid_init(void)
 {
-	int n = spl_cpuid_dt_walk();
+	int n;
+
+	spl_cpuid_ro.ncpus = max_ncpus;
+	n = spl_cpuid_dt_walk();
 
 	if (n > 0) {
 		spl_bootlog("SPL: cpu ids from IODeviceTree: %d of %u cpus\n",
@@ -211,7 +226,7 @@ getcpuid(void)
 	uint64_t mpidr_el1;
 	uint32_t key;
 
-	if (max_ncpus <= 1)
+	if (spl_cpuid_ro.ncpus <= 1)
 		return (0);
 
 	asm volatile("mrs %0, mpidr_el1" : "=r" (mpidr_el1));
