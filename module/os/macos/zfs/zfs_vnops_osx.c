@@ -6847,6 +6847,10 @@ zfs_znode_asyncput_impl(znode_t *zp)
 	// This may block, if waiting is required.
 	zfs_znode_asyncwait(zp->z_zfsvfs, zp);
 
+	/* A removed file: see zfs_zrele_async() */
+	if (zp->z_unlinked)
+		(void) vnode_recycle(ZTOV(zp));
+
 	// Safe to release now that it is attached.
 	VN_RELE(ZTOV(zp));
 
@@ -6864,6 +6868,10 @@ zfs_znode_asyncput(znode_t *zp)
 	vnode_t *vp = ZTOV(zp);
 
 	VERIFY3P(tq, !=, NULL);
+
+	/* A removed file: see zfs_zrele_async() */
+	if (vp != NULL && zp->z_unlinked)
+		(void) vnode_recycle(vp);
 
 	/* If iocount > 1, AND, vp is set (not async_get) */
 	if (vp != NULL && vnode_iocount(vp) > 1) {
