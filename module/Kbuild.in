@@ -243,6 +243,7 @@ ZCOMMON_OBJS := \
 	zfs_fletcher.o \
 	zfs_fletcher_superscalar.o \
 	zfs_fletcher_superscalar4.o \
+	zfs_glob.o \
 	zfs_namecheck.o \
 	zfs_prop.o \
 	zfs_valstr.o \
