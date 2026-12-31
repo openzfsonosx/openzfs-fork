@@ -1759,6 +1759,7 @@ typedef enum zfs_ioc {
 	ZFS_IOC_POOL_PREFETCH,			/* 0x5a58 */
 	ZFS_IOC_DDT_PRUNE,			/* 0x5a59 */
 	ZFS_IOC_POOL_CONDENSE,			/* 0x5a5a */
+	ZFS_IOC_FIND,				/* 0x5a5b */
 
 	/*
 	 * Per-platform (Optional) - 8/128 numbers reserved.
@@ -2053,6 +2054,24 @@ typedef enum {
  */
 #define	DDT_PRUNE_UNIT		"ddt_prune_unit"
 #define	DDT_PRUNE_AMOUNT	"ddt_prune_amount"
+
+/*
+ * The following are names used when invoking ZFS_IOC_FIND.
+ */
+#define	ZFS_FIND_PATTERN	"find_pattern"
+#define	ZFS_FIND_FLAGS		"find_flags"
+#define	ZFS_FIND_CURSOR		"find_cursor"
+#define	ZFS_FIND_ZAPCURSOR	"find_zapcursor"
+#define	ZFS_FIND_MAXOBJS	"find_maxobjs"
+#define	ZFS_FIND_MAXMATCH	"find_maxmatch"
+#define	ZFS_FIND_DIROBJ		"find_dirobj"
+#define	ZFS_FIND_OBJ		"find_obj"
+#define	ZFS_FIND_TYPE		"find_type"
+#define	ZFS_FIND_NAME		"find_name"
+#define	ZFS_FIND_SCANNED	"find_scanned"
+
+/* ZFS_FIND_FLAGS */
+#define	ZFS_FIND_CASEFOLD	0x1	/* case-insensitive match */
 
 /*
  * Flags for ZFS_IOC_VDEV_SET_STATE

@@ -207,6 +207,8 @@
 #include <sys/ddt.h>
 
 #include "zfs_namecheck.h"
+#include "zfs_glob.h"
+#include <sys/u8_textprep.h>
 #include "zfs_prop.h"
 #include "zfs_deleg.h"
 #include "zfs_comutil.h"
@@ -4979,6 +4981,212 @@ zfs_ioc_ddt_prune(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
 }
 
 /*
+ * Find entries by name in a filesystem or snapshot, without the VFS:
+ * walk the objset in object-number order, read each directory ZAP and
+ * glob-match each entry's name.  Returns the matches in batches; the
+ * caller turns (directory, name) into a path, for example with
+ * ZFS_IOC_OBJ_TO_PATH on the directory, which is reliable because
+ * directories cannot be hard linked.
+ *
+ * Like "zfs diff" this shows every name regardless of directory
+ * permissions, so it uses the same "diff" permission.
+ *
+ * A call stops after find_maxobjs objects or find_maxmatch matches,
+ * whichever comes first, so that no call runs for long, and returns a
+ * cursor to continue from.  Stopping inside a directory also returns
+ * that directory's serialized ZAP cursor.  The walk is not a snapshot of
+ * a live filesystem: entries created, removed or renamed meanwhile may
+ * or may not be reported, as with find(1).  Use a snapshot for a
+ * consistent result.
+ *
+ * Pattern and names are normalized as the dataset's "normalization"
+ * property says, and with find_flags ZFS_FIND_CASEFOLD also folded to
+ * upper case (Unicode-aware), before zfs_glob_match().
+ *
+ * innvl: {
+ *     "find_pattern" -> string
+ *     (optional) "find_flags" -> uint64_t (ZFS_FIND_CASEFOLD)
+ *     (optional) "find_cursor" -> uint64_t, from the last call's outnvl
+ *     (optional) "find_zapcursor" -> uint64_t, likewise
+ *     (optional) "find_maxobjs" -> uint64_t, objects to look at
+ *     (optional) "find_maxmatch" -> uint64_t, matches to return
+ * }
+ *
+ * outnvl: {
+ *     "find_dirobj" -> uint64_t array, directory holding each match
+ *     "find_obj" -> uint64_t array, each match's object
+ *     "find_type" -> uint8_t array, each match's DT_* type
+ *     "find_name" -> string array, each match's name
+ *     "find_scanned" -> uint64_t, objects looked at in this call
+ *     (unless done) "find_cursor" -> uint64_t
+ *     (when stopped in a directory) "find_zapcursor" -> uint64_t
+ * }
+ */
+static const zfs_ioc_key_t zfs_keys_find[] = {
+	{ZFS_FIND_PATTERN,	DATA_TYPE_STRING,	0},
+	{ZFS_FIND_FLAGS,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{ZFS_FIND_CURSOR,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{ZFS_FIND_ZAPCURSOR,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{ZFS_FIND_MAXOBJS,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{ZFS_FIND_MAXMATCH,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+};
+
+#define	ZFS_FIND_MAXOBJS_DEFAULT	(64 * 1024)
+#define	ZFS_FIND_MAXMATCH_DEFAULT	4096
+#define	ZFS_FIND_MAXMATCH_LIMIT		(64 * 1024)
+#define	ZFS_FIND_NAMEBUF		(ZAP_MAXNAMELEN_NEW * 4)
+
+/* normalize s into buf as normflags say; s itself if nothing to do */
+static const char *
+zfs_find_prep(const char *s, char *buf, int normflags)
+{
+	size_t inlen, outlen = ZFS_FIND_NAMEBUF - 1;
+	int err = 0;
+
+	if (normflags == 0)
+		return (s);
+	inlen = strlen(s) + 1;
+	(void) u8_textprep_str((char *)s, &inlen, buf, &outlen,
+	    normflags | U8_TEXTPREP_IGNORE_NULL | U8_TEXTPREP_IGNORE_INVALID,
+	    U8_UNICODE_LATEST, &err);
+	if (err != 0)
+		return (s);
+	buf[ZFS_FIND_NAMEBUF - 1 - outlen] = '\0';
+	return (buf);
+}
+
+static int
+zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	const char *pattern = fnvlist_lookup_string(innvl, ZFS_FIND_PATTERN);
+	const char *pat;
+	uint64_t flags = 0, obj = 0, zcur = 0, norm = 0;
+	uint64_t maxobjs = ZFS_FIND_MAXOBJS_DEFAULT;
+	uint64_t maxmatch = ZFS_FIND_MAXMATCH_DEFAULT;
+	uint64_t n = 0, scanned = 0, *dirobjs, *objs;
+	uint8_t *types;
+	char **names, *patbuf, *namebuf;
+	zap_attribute_t *za;
+	objset_t *os;
+	boolean_t done = B_FALSE, stopped_in_dir = B_FALSE;
+	int normflags, globflags = 0, error;
+
+	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_FLAGS, &flags);
+	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_CURSOR, &obj);
+	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_ZAPCURSOR, &zcur);
+	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_MAXOBJS, &maxobjs);
+	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_MAXMATCH, &maxmatch);
+	if ((flags & ~ZFS_FIND_CASEFOLD) != 0 ||
+	    strlen(pattern) >= ZAP_MAXNAMELEN_NEW)
+		return (SET_ERROR(EINVAL));
+	maxobjs = MAX(maxobjs, 1);
+	maxmatch = MIN(MAX(maxmatch, 1), ZFS_FIND_MAXMATCH_LIMIT);
+
+	if ((error = dmu_objset_hold_flags(dsname, B_TRUE, FTAG, &os)) != 0)
+		return (error);
+	if (dmu_objset_type(os) != DMU_OST_ZFS) {
+		dmu_objset_rele_flags(os, B_TRUE, FTAG);
+		return (SET_ERROR(EINVAL));
+	}
+
+	(void) zfs_get_zplprop(os, ZFS_PROP_NORMALIZE, &norm);
+	normflags = (int)norm;
+	if (flags & ZFS_FIND_CASEFOLD) {
+		normflags |= U8_TEXTPREP_TOUPPER;
+		globflags |= ZFS_GLOB_CASEFOLD;
+	}
+
+	patbuf = kmem_alloc(ZFS_FIND_NAMEBUF, KM_SLEEP);
+	namebuf = kmem_alloc(ZFS_FIND_NAMEBUF, KM_SLEEP);
+	dirobjs = kmem_alloc(maxmatch * sizeof (uint64_t), KM_SLEEP);
+	objs = kmem_alloc(maxmatch * sizeof (uint64_t), KM_SLEEP);
+	types = kmem_alloc(maxmatch * sizeof (uint8_t), KM_SLEEP);
+	names = kmem_zalloc(maxmatch * sizeof (char *), KM_SLEEP);
+	za = zap_attribute_long_alloc();
+	pat = zfs_find_prep(pattern, patbuf, normflags);
+
+	/* obj is the next object to look at; 0, the meta-dnode, is no dir */
+	for (;;) {
+		dmu_object_info_t doi;
+		zap_cursor_t zc;
+
+		if (scanned >= maxobjs || n >= maxmatch)
+			break;
+		if ((scanned & 1023) == 1023 && issig()) {
+			error = SET_ERROR(EINTR);
+			break;
+		}
+
+		if (dmu_object_info(os, obj, &doi) == 0 &&
+		    doi.doi_type == DMU_OT_DIRECTORY_CONTENTS) {
+			if (zcur != 0)
+				zap_cursor_init_serialized(&zc, os, obj, zcur);
+			else
+				zap_cursor_init(&zc, os, obj);
+			zcur = 0;
+			for (; zap_cursor_retrieve(&zc, za) == 0;
+			    zap_cursor_advance(&zc)) {
+				const char *nm = zfs_find_prep(za->za_name,
+				    namebuf, normflags);
+				uint64_t de = za->za_first_integer;
+
+				if (!zfs_glob_match(pat, nm, globflags))
+					continue;
+				if (n == maxmatch) {
+					zcur = zap_cursor_serialize(&zc);
+					stopped_in_dir = B_TRUE;
+					break;
+				}
+				dirobjs[n] = obj;
+				objs[n] = ZFS_DIRENT_OBJ(de);
+				types[n] = ZFS_DIRENT_TYPE(de);
+				names[n] = spa_strdup(za->za_name);
+				n++;
+			}
+			zap_cursor_fini(&zc);
+			if (stopped_in_dir)
+				break;
+		}
+		scanned++;
+
+		error = dmu_object_next(os, &obj, B_FALSE, 0);
+		if (error == ESRCH) {
+			error = 0;
+			done = B_TRUE;
+			break;
+		} else if (error != 0) {
+			break;
+		}
+	}
+
+	if (error == 0) {
+		fnvlist_add_uint64_array(outnvl, ZFS_FIND_DIROBJ, dirobjs, n);
+		fnvlist_add_uint64_array(outnvl, ZFS_FIND_OBJ, objs, n);
+		fnvlist_add_uint8_array(outnvl, ZFS_FIND_TYPE, types, n);
+		fnvlist_add_string_array(outnvl, ZFS_FIND_NAME,
+		    (const char * const *)names, n);
+		fnvlist_add_uint64(outnvl, ZFS_FIND_SCANNED, scanned);
+		if (!done)
+			fnvlist_add_uint64(outnvl, ZFS_FIND_CURSOR, obj);
+		if (stopped_in_dir)
+			fnvlist_add_uint64(outnvl, ZFS_FIND_ZAPCURSOR, zcur);
+	}
+
+	for (uint64_t i = 0; i < n; i++)
+		spa_strfree(names[i]);
+	zap_attribute_free(za);
+	kmem_free(names, maxmatch * sizeof (char *));
+	kmem_free(types, maxmatch * sizeof (uint8_t));
+	kmem_free(objs, maxmatch * sizeof (uint64_t));
+	kmem_free(dirobjs, maxmatch * sizeof (uint64_t));
+	kmem_free(namebuf, ZFS_FIND_NAMEBUF);
+	kmem_free(patbuf, ZFS_FIND_NAMEBUF);
+	dmu_objset_rele_flags(os, B_TRUE, FTAG);
+
+	return (error);
+}
+
+/*
  * This ioctl waits for activity of a particular type to complete. If there is
  * no activity of that type in progress, it returns immediately, and the
  * returned value "waited" is false. If there is activity in progress, and no
@@ -8213,6 +8421,11 @@ zfs_ioctl_init(void)
 	    zfs_ioc_ddt_prune, zfs_secpolicy_config, POOL_NAME,
 	    POOL_CHECK_SUSPENDED | POOL_CHECK_READONLY, B_TRUE, B_TRUE,
 	    zfs_keys_ddt_prune, ARRAY_SIZE(zfs_keys_ddt_prune));
+
+	zfs_ioctl_register("find", ZFS_IOC_FIND,
+	    zfs_ioc_find, zfs_secpolicy_diff, DATASET_NAME,
+	    POOL_CHECK_SUSPENDED, B_FALSE, B_FALSE,
+	    zfs_keys_find, ARRAY_SIZE(zfs_keys_find));
 
 	/* IOCTLS that use the legacy function signature */
 

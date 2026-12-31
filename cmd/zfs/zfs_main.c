@@ -59,6 +59,7 @@
 
 #include <libzfs.h>
 #include <libzfs_core.h>
+#include <sys/zfs_ioctl.h>
 #include <zfs_prop.h>
 #include <zfs_deleg.h>
 #include <libzutil.h>
@@ -102,6 +103,7 @@ static int zfs_do_hold(int argc, char **argv);
 static int zfs_do_holds(int argc, char **argv);
 static int zfs_do_release(int argc, char **argv);
 static int zfs_do_diff(int argc, char **argv);
+static int zfs_do_find(int argc, char **argv);
 static int zfs_do_bookmark(int argc, char **argv);
 static int zfs_do_channel_program(int argc, char **argv);
 static int zfs_do_load_key(int argc, char **argv);
@@ -158,6 +160,7 @@ typedef enum {
 	HELP_HOLDS,
 	HELP_RELEASE,
 	HELP_DIFF,
+	HELP_FIND,
 	HELP_BOOKMARK,
 	HELP_CHANNEL_PROGRAM,
 	HELP_LOAD_KEY,
@@ -201,6 +204,7 @@ static zfs_command_t command_table[] = {
 	{ "rename",	zfs_do_rename,		HELP_RENAME		},
 	{ "bookmark",	zfs_do_bookmark,	HELP_BOOKMARK		},
 	{ "diff",	zfs_do_diff,		HELP_DIFF		},
+	{ "find",	zfs_do_find,		HELP_FIND		},
 	{ NULL },
 	{ "list",	zfs_do_list,		HELP_LIST		},
 	{ NULL },
@@ -388,6 +392,8 @@ get_usage(zfs_help_t idx)
 	case HELP_DIFF:
 		return ("\tdiff [-FHth] <snapshot> "
 		    "[snapshot|filesystem]\n");
+	case HELP_FIND:
+		return ("\tfind [-cHi] <filesystem|snapshot> <pattern>\n");
 	case HELP_BOOKMARK:
 		return ("\tbookmark [-r] <snapshot|bookmark> "
 		    "<newbookmark>\n");
@@ -8154,6 +8160,149 @@ static int
 zfs_do_unshare(int argc, char **argv)
 {
 	return (unshare_unmount(OP_SHARE, argc, argv));
+}
+
+/*
+ * zfs find [-cHi] <filesystem|snapshot> <pattern>
+ *
+ * Print every entry whose name matches the glob pattern, by walking the
+ * dataset's directories in the kernel (ZFS_IOC_FIND) rather than
+ * through the VFS.  Paths are prefixed with the mountpoint (for a
+ * snapshot, its .zfs/snapshot directory) unless -H is given; an
+ * unmounted dataset gives "dataset:path".  Needs the "diff" permission.
+ *
+ *	-c	print only the number of matches
+ *	-H	print paths relative to the dataset root
+ *	-i	match case-insensitively
+ */
+static int
+zfs_do_find(int argc, char **argv)
+{
+	boolean_t count_only = B_FALSE, relative = B_FALSE;
+	uint64_t flags = 0, nmatch = 0, lastdir = UINT64_MAX;
+	char *fsname, *atp, *mntpnt = NULL, *prefix = NULL;
+	char dirpath[MAXPATHLEN * 2] = "";
+	const char *dsname, *pattern;
+	zfs_handle_t *zhp;
+	nvlist_t *args;
+	int c, err = 0;
+
+	while ((c = getopt(argc, argv, "cHi")) != -1) {
+		switch (c) {
+		case 'c':
+			count_only = B_TRUE;
+			break;
+		case 'H':
+			relative = B_TRUE;
+			break;
+		case 'i':
+			flags |= ZFS_FIND_CASEFOLD;
+			break;
+		default:
+			(void) fprintf(stderr,
+			    "invalid option '%c'\n", optopt);
+			usage(B_FALSE);
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc != 2) {
+		(void) fprintf(stderr, "need a filesystem or "
+		    "snapshot, and a pattern\n");
+		usage(B_FALSE);
+	}
+	dsname = argv[0];
+	pattern = argv[1];
+
+	/* the mountpoint that paths hang off */
+	fsname = safe_strdup(dsname);
+	if ((atp = strchr(fsname, '@')) != NULL)
+		*atp = '\0';
+	if ((zhp = zfs_open(g_zfs, fsname, ZFS_TYPE_FILESYSTEM)) == NULL) {
+		free(fsname);
+		return (1);
+	}
+	if (relative) {
+		prefix = safe_strdup("");
+	} else if (zfs_is_mounted(zhp, &mntpnt)) {
+		if (atp != NULL)
+			(void) asprintf(&prefix, "%s/.zfs/snapshot/%s",
+			    strcmp(mntpnt, "/") == 0 ? "" : mntpnt, atp + 1);
+		else
+			prefix = safe_strdup(strcmp(mntpnt, "/") == 0 ?
+			    "" : mntpnt);
+		free(mntpnt);
+	} else {
+		(void) asprintf(&prefix, "%s:", dsname);
+	}
+	zfs_close(zhp);
+	free(fsname);
+	if (prefix == NULL)
+		nomem();
+
+	args = fnvlist_alloc();
+	if (flags != 0)
+		fnvlist_add_uint64(args, ZFS_FIND_FLAGS, flags);
+
+	for (;;) {
+		nvlist_t *res = NULL;
+		uint64_t *dirobjs, cursor, zcur;
+		char **names;
+		uint_t n, n2;
+
+		err = lzc_find(dsname, pattern, args, &res);
+		if (err != 0) {
+			(void) fprintf(stderr, "cannot search '%s': %s\n",
+			    dsname, strerror(err));
+			fnvlist_free(res);
+			break;
+		}
+		dirobjs = fnvlist_lookup_uint64_array(res, ZFS_FIND_DIROBJ, &n);
+		VERIFY0(nvlist_lookup_string_array(res, ZFS_FIND_NAME,
+		    &names, &n2));
+		VERIFY3U(n, ==, n2);
+		nmatch += n;
+
+		for (uint_t i = 0; !count_only && i < n; i++) {
+			/* a directory's matches come together: cache one */
+			if (dirobjs[i] != lastdir) {
+				zfs_cmd_t zc = {"\0"};
+
+				(void) strlcpy(zc.zc_name, dsname,
+				    sizeof (zc.zc_name));
+				zc.zc_obj = dirobjs[i];
+				if (zfs_ioctl(g_zfs, ZFS_IOC_OBJ_TO_PATH,
+				    &zc) == 0)
+					(void) strlcpy(dirpath,
+					    strcmp(zc.zc_value, "/") == 0 ?
+					    "" : zc.zc_value,
+					    sizeof (dirpath));
+				else
+					(void) snprintf(dirpath,
+					    sizeof (dirpath), "/<0x%llx>",
+					    (u_longlong_t)dirobjs[i]);
+				lastdir = dirobjs[i];
+			}
+			(void) printf("%s%s/%s\n", prefix, dirpath, names[i]);
+		}
+
+		if (nvlist_lookup_uint64(res, ZFS_FIND_CURSOR, &cursor) != 0) {
+			fnvlist_free(res);
+			break;
+		}
+		fnvlist_add_uint64(args, ZFS_FIND_CURSOR, cursor);
+		if (nvlist_lookup_uint64(res, ZFS_FIND_ZAPCURSOR, &zcur) == 0)
+			fnvlist_add_uint64(args, ZFS_FIND_ZAPCURSOR, zcur);
+		else
+			(void) nvlist_remove_all(args, ZFS_FIND_ZAPCURSOR);
+		fnvlist_free(res);
+	}
+
+	if (err == 0 && count_only)
+		(void) printf("%llu\n", (u_longlong_t)nmatch);
+	fnvlist_free(args);
+	free(prefix);
+	return (err != 0);
 }
 
 static int
