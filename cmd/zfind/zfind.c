@@ -1,23 +1,13 @@
 // SPDX-License-Identifier: CDDL-1.0
 /*
- * CDDL HEADER START
+ * This file and its contents are supplied under the terms of the
+ * Common Development and Distribution License ("CDDL"), version 1.0.
+ * You may only use this file in accordance with the terms of version
+ * 1.0 of the CDDL.
  *
- * The contents of this file are subject to the terms of the
- * Common Development and Distribution License (the "License").
- * You may not use this file except in compliance with the License.
- *
- * You can obtain a copy of the license at usr/src/OPENSOLARIS.LICENSE
- * or https://opensource.org/licenses/CDDL-1.0.
- * See the License for the specific language governing permissions
- * and limitations under the License.
- *
- * When distributing Covered Code, include this CDDL HEADER in each
- * file and include the License file at usr/src/OPENSOLARIS.LICENSE.
- * If applicable, add the following below this CDDL HEADER, with the
- * fields enclosed by brackets "[]" replaced with your own identifying
- * information: Portions Copyright [yyyy] [name of copyright owner]
- *
- * CDDL HEADER END
+ * A full copy of the text of the CDDL should have accompanied this
+ * source.  A copy of the CDDL is also available via the Internet at
+ * https://opensource.org/license/CDDL-1.0.
  */
 
 /*
@@ -32,13 +22,13 @@
  *
  *	zfind [-j threads] [-i] [-c] [-q] dataset[@snap] pattern
  *
- * pattern is a glob, matched against the entry name as find -name does.
+ * pattern is a glob, matched against the entry name as find -name does,
+ * by zfs_glob_match() (module/zcommon), which the kernel side can share.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fnmatch.h>
 #include <dirent.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -51,6 +41,7 @@
 #include <sys/dsl_pool.h>
 #include <sys/zap.h>
 #include <sys/zfs_znode.h>
+#include "zfs_glob.h"
 
 typedef struct zf_ent {
 	uint64_t	ze_obj;		/* child dir (dirs) or unused */
@@ -77,7 +68,7 @@ typedef struct zf_thread {
 
 static objset_t *zf_os;
 static const char *zf_pattern;
-static int zf_fnflags;
+static int zf_globflags;
 static int zf_nthreads = 1;
 static const uint64_t zf_chunk = 4096;	/* objects per thread stripe */
 
@@ -152,8 +143,8 @@ zf_walk(void *arg)
 				if (ZFS_DIRENT_TYPE(de) == DT_DIR)
 					zf_push(&zt->zt_dirs, child, obj,
 					    za->za_name);
-				if (fnmatch(zf_pattern, za->za_name,
-				    zf_fnflags) == 0)
+				if (zfs_glob_match(zf_pattern, za->za_name,
+				    zf_globflags))
 					zf_push(&zt->zt_hits, child, obj,
 					    za->za_name);
 			}
@@ -233,7 +224,7 @@ main(int argc, char **argv)
 				usage();
 			break;
 		case 'i':
-			zf_fnflags |= FNM_CASEFOLD;
+			zf_globflags |= ZFS_GLOB_CASEFOLD;
 			break;
 		case 'c':
 			count_only = B_TRUE;
