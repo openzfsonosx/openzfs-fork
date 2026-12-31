@@ -6318,6 +6318,13 @@ zfs_vnop_clonefile(struct vnop_clonefile_args *ap)
 	error = zfs_clone_range(inzp, &inoff, outzp, &outoff,
 		&len, cr);
 
+	/*
+	 * clonefile(2) gives the clone the extended attributes of the
+	 * source too (resource fork, Finder info, tags, quarantine).
+	 */
+	if (error == 0 && inzp->z_zfsvfs->z_xattr)
+		error = zpl_xattr_clone(invp, ZTOV(outzp), cr);
+
 #if	defined(MAC_OS_X_VERSION_14) &&	\
 	(MAC_OS_X_VERSION_MIN_REQUIRED >= MAC_OS_X_VERSION_14)
 	/*
