@@ -5669,10 +5669,12 @@ zfs_vnop_removenamedstream(struct vnop_removenamedstream_args *ap)
 	/*
 	 * It turns out that even though APPLE uses makenamedstream() to
 	 * create a stream, for example compression, they use vnop_removexattr
-	 * to delete it, so this appears not in use.
+	 * to delete it, so this appears not in use.  unlink(2) of
+	 * "file/..namedfork/rsrc" does come here: return ENOTSUP, as APFS
+	 * does.
 	 */
 	dprintf("zfs_vnop_removenamedstream\n");
-	error = EPERM;
+	error = SET_ERROR(ENOTSUP);
 out:
 	zfs_exit(zfsvfs, FTAG);
 	return (error);
