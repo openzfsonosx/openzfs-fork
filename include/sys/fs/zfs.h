@@ -2071,12 +2071,17 @@ typedef enum {
 #define	ZFS_FIND_TYPE		"find_type"
 #define	ZFS_FIND_NAME		"find_name"
 #define	ZFS_FIND_SCANNED	"find_scanned"
+#define	ZFS_FIND_DIR_PARENT	"find_dir_parent"
+#define	ZFS_FIND_DIR_OBJ	"find_dir_obj"
+#define	ZFS_FIND_DIR_NAME	"find_dir_name"
+#define	ZFS_FIND_ROOTOBJ	"find_rootobj"
 #define	ZFS_FIND_ERROBJ		"find_errobj"
 #define	ZFS_FIND_ERRNO		"find_errno"
 #define	ZFS_FIND_NORMFAIL	"find_normfail"
 
 /* ZFS_FIND_FLAGS */
 #define	ZFS_FIND_CASEFOLD	0x1	/* case-insensitive match */
+#define	ZFS_FIND_DIRS		0x2	/* also return every dir entry */
 
 /*
  * Flags for ZFS_IOC_VDEV_SET_STATE
