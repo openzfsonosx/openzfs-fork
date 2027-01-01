@@ -8188,6 +8188,10 @@ typedef struct find_chunk {
 	char		**fc_names;
 	size_t		fc_n;
 	size_t		fc_cap;
+	uint64_t	*fc_errobjs;	/* objects that could not be read */
+	uint64_t	*fc_errnos;
+	size_t		fc_nerr;
+	uint64_t	fc_normfail;	/* names matched without normalizing */
 	int		fc_err;
 } find_chunk_t;
 
@@ -8214,9 +8218,9 @@ find_chunk_run(find_job_t *fj, find_chunk_t *fc)
 
 	for (;;) {
 		nvlist_t *res = NULL;
-		uint64_t *dirobjs, cursor, zcur;
+		uint64_t *dirobjs, *errobjs, *errnos, cursor, zcur;
 		char **names;
-		uint_t n, n2;
+		uint_t n, n2, ne, ne2;
 
 		fc->fc_err = lzc_find(fj->fj_dsname, fj->fj_pattern, args,
 		    &res);
@@ -8228,6 +8232,23 @@ find_chunk_run(find_job_t *fj, find_chunk_t *fc)
 		VERIFY0(nvlist_lookup_string_array(res, ZFS_FIND_NAME,
 		    &names, &n2));
 		VERIFY3U(n, ==, n2);
+		errobjs = fnvlist_lookup_uint64_array(res, ZFS_FIND_ERROBJ,
+		    &ne);
+		errnos = fnvlist_lookup_uint64_array(res, ZFS_FIND_ERRNO, &ne2);
+		VERIFY3U(ne, ==, ne2);
+		if (ne > 0) {
+			fc->fc_errobjs = safe_realloc(fc->fc_errobjs,
+			    (fc->fc_nerr + ne) * sizeof (uint64_t));
+			fc->fc_errnos = safe_realloc(fc->fc_errnos,
+			    (fc->fc_nerr + ne) * sizeof (uint64_t));
+			memcpy(&fc->fc_errobjs[fc->fc_nerr], errobjs,
+			    ne * sizeof (uint64_t));
+			memcpy(&fc->fc_errnos[fc->fc_nerr], errnos,
+			    ne * sizeof (uint64_t));
+			fc->fc_nerr += ne;
+		}
+		fc->fc_normfail += fnvlist_lookup_uint64(res,
+		    ZFS_FIND_NORMFAIL);
 
 		if (fj->fj_count_only) {
 			fc->fc_n += n;
@@ -8278,11 +8299,27 @@ find_worker(void *arg)
 	return (NULL);
 }
 
+/* a directory's path in dsname, or "/<0x...>" if it has none */
+static void
+find_dir_path(const char *dsname, uint64_t obj, char *buf, size_t len)
+{
+	zfs_cmd_t zc = {"\0"};
+
+	(void) strlcpy(zc.zc_name, dsname, sizeof (zc.zc_name));
+	zc.zc_obj = obj;
+	if (zfs_ioctl(g_zfs, ZFS_IOC_OBJ_TO_PATH, &zc) == 0)
+		(void) strlcpy(buf, strcmp(zc.zc_value, "/") == 0 ? "" :
+		    zc.zc_value, len);
+	else
+		(void) snprintf(buf, len, "/<0x%llx>", (u_longlong_t)obj);
+}
+
 static int
 zfs_do_find(int argc, char **argv)
 {
-	boolean_t relative = B_FALSE;
+	boolean_t relative = B_FALSE, readerr = B_FALSE;
 	uint64_t nmatch = 0, lastdir = UINT64_MAX, maxobj, chunk;
+	uint64_t normfail = 0;
 	char *fsname, *atp, *mntpnt = NULL, *prefix = NULL;
 	char dirpath[MAXPATHLEN * 2] = "";
 	find_job_t fj = { 0 };
@@ -8356,7 +8393,7 @@ zfs_do_find(int argc, char **argv)
 
 	/* a one-object call says how far the objects go */
 	args = fnvlist_alloc();
-	fnvlist_add_uint64(args, ZFS_FIND_MAXOBJS, 1);
+	fnvlist_add_uint64(args, ZFS_FIND_BUDGET, 1);
 	fnvlist_add_uint64(args, ZFS_FIND_ENDOBJ, 1);
 	err = lzc_find(fj.fj_dsname, fj.fj_pattern, args, &res);
 	fnvlist_free(args);
@@ -8399,24 +8436,22 @@ zfs_do_find(int argc, char **argv)
 			    fj.fj_dsname, strerror(err));
 		}
 		nmatch += fc->fc_n;
+		normfail += fc->fc_normfail;
+		for (size_t j = 0; j < fc->fc_nerr; j++) {
+			char path[MAXPATHLEN * 2];
+
+			find_dir_path(fj.fj_dsname, fc->fc_errobjs[j], path,
+			    sizeof (path));
+			(void) fprintf(stderr, "zfs find: cannot read "
+			    "'%s%s': %s\n", prefix, path,
+			    strerror((int)fc->fc_errnos[j]));
+			readerr = B_TRUE;
+		}
 		for (size_t j = 0; !fj.fj_count_only && j < fc->fc_n; j++) {
 			/* a directory's matches come together: cache one */
 			if (fc->fc_dirobjs[j] != lastdir) {
-				zfs_cmd_t zc = {"\0"};
-
-				(void) strlcpy(zc.zc_name, fj.fj_dsname,
-				    sizeof (zc.zc_name));
-				zc.zc_obj = fc->fc_dirobjs[j];
-				if (zfs_ioctl(g_zfs, ZFS_IOC_OBJ_TO_PATH,
-				    &zc) == 0)
-					(void) strlcpy(dirpath,
-					    strcmp(zc.zc_value, "/") == 0 ?
-					    "" : zc.zc_value,
-					    sizeof (dirpath));
-				else
-					(void) snprintf(dirpath,
-					    sizeof (dirpath), "/<0x%llx>",
-					    (u_longlong_t)fc->fc_dirobjs[j]);
+				find_dir_path(fj.fj_dsname, fc->fc_dirobjs[j],
+				    dirpath, sizeof (dirpath));
 				lastdir = fc->fc_dirobjs[j];
 			}
 			if (err == 0)
@@ -8426,14 +8461,20 @@ zfs_do_find(int argc, char **argv)
 		}
 		free(fc->fc_names);
 		free(fc->fc_dirobjs);
+		free(fc->fc_errobjs);
+		free(fc->fc_errnos);
 	}
 	if (err == 0 && fj.fj_count_only)
 		(void) printf("%llu\n", (u_longlong_t)nmatch);
+	if (normfail > 0)
+		(void) fprintf(stderr, "zfs find: %llu names could not be "
+		    "normalized, and were matched as stored\n",
+		    (u_longlong_t)normfail);
 
 	VERIFY0(pthread_mutex_destroy(&fj.fj_lock));
 	free(fj.fj_chunks);
 	free(prefix);
-	return (err != 0);
+	return (err != 0 || readerr);
 }
 
 static int

@@ -65,6 +65,9 @@ The pattern and the names are normalized according to the dataset's
 .Sy normalization
 property before they are compared.
 .Pp
+A directory that cannot be read is reported and skipped, and the search goes
+on; the exit status is then 1.
+.Pp
 On a file system in use, entries created, removed or renamed during the search
 may or may not be printed.
 Search a snapshot for a consistent result.

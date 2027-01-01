@@ -2062,7 +2062,7 @@ typedef enum {
 #define	ZFS_FIND_FLAGS		"find_flags"
 #define	ZFS_FIND_CURSOR		"find_cursor"
 #define	ZFS_FIND_ZAPCURSOR	"find_zapcursor"
-#define	ZFS_FIND_MAXOBJS	"find_maxobjs"
+#define	ZFS_FIND_BUDGET		"find_budget"
 #define	ZFS_FIND_MAXMATCH	"find_maxmatch"
 #define	ZFS_FIND_ENDOBJ		"find_endobj"
 #define	ZFS_FIND_MAXOBJ		"find_maxobj"
@@ -2071,6 +2071,9 @@ typedef enum {
 #define	ZFS_FIND_TYPE		"find_type"
 #define	ZFS_FIND_NAME		"find_name"
 #define	ZFS_FIND_SCANNED	"find_scanned"
+#define	ZFS_FIND_ERROBJ		"find_errobj"
+#define	ZFS_FIND_ERRNO		"find_errno"
+#define	ZFS_FIND_NORMFAIL	"find_normfail"
 
 /* ZFS_FIND_FLAGS */
 #define	ZFS_FIND_CASEFOLD	0x1	/* case-insensitive match */

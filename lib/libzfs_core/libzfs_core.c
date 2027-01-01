@@ -2104,10 +2104,11 @@ lzc_ddt_prune(const char *pool, zpool_ddt_prune_unit_t unit, uint64_t amount)
 /*
  * Look for entries named like pattern (a glob) in a filesystem or
  * snapshot, one batch per call.  args may carry ZFS_FIND_FLAGS,
- * ZFS_FIND_MAXOBJS and ZFS_FIND_MAXMATCH, and must carry the previous
- * result's ZFS_FIND_CURSOR and ZFS_FIND_ZAPCURSOR (when present) to
- * continue; *resultp gets the batch.  The walk is done when the result
- * has no ZFS_FIND_CURSOR.  See zfs_ioc_find() for the details.
+ * ZFS_FIND_BUDGET, ZFS_FIND_MAXMATCH and ZFS_FIND_ENDOBJ, and must
+ * carry the previous result's ZFS_FIND_CURSOR and ZFS_FIND_ZAPCURSOR
+ * (when present) to continue; *resultp gets the batch.  The walk is
+ * done when the result has no ZFS_FIND_CURSOR.  See zfs_ioc_find() for
+ * the details.
  */
 int
 lzc_find(const char *fsname, const char *pattern, nvlist_t *args,

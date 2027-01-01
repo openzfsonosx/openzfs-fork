@@ -4989,29 +4989,44 @@ zfs_ioc_ddt_prune(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
  * directories cannot be hard linked.
  *
  * Like "zfs diff" this shows every name regardless of directory
- * permissions, so it uses the same "diff" permission.
+ * permissions, so it uses the same "diff" permission.  Like zfs diff
+ * it takes a long hold on the dataset and drops the pool config lock,
+ * so a slow walk does not hold up syncing or other zfs commands.  An
+ * encrypted dataset needs its key loaded (EACCES otherwise).
  *
- * A call stops after find_maxobjs objects or find_maxmatch matches,
- * whichever comes first, so that no call runs for long, and returns a
- * cursor to continue from.  Stopping inside a directory also returns
- * that directory's serialized ZAP cursor.  find_endobj limits the walk
- * to objects below it, and find_maxobj reports where objects end, so
- * that a caller can split the range and run calls in parallel.
+ * A call stops once it has used its budget of find_budget work units
+ * (one for each object and one for each directory entry it looks at),
+ * or found find_maxmatch matches, so that no call runs for long, and
+ * returns a cursor to continue from.  Stopping inside a directory also
+ * returns that directory's serialized ZAP cursor.  Every call makes
+ * progress, however small its budget.  find_endobj limits the walk to
+ * objects below it, and find_maxobj reports where objects end, so that
+ * a caller can split the range and run calls in parallel.
+ *
+ * A directory (or object) that cannot be read does not end the walk:
+ * it is reported in find_errobj/find_errno and the walk goes on, so a
+ * caller can warn about it, as find(1) does.  A call stops early when
+ * it has ZFS_FIND_MAXERR of them to report.
  *
  * The walk is not a snapshot of a live filesystem: entries created,
  * removed or renamed meanwhile may or may not be reported, as with
- * find(1).  Use a snapshot for a consistent result.
+ * find(1).  If the directory a ZAP cursor was saved in is removed and
+ * its object number reused for a new directory before the next call,
+ * the cursor applies to the new one.  Use a snapshot for a consistent
+ * result.
  *
  * Pattern and names are normalized as the dataset's "normalization"
  * property says, and with find_flags ZFS_FIND_CASEFOLD also folded to
- * upper case (Unicode-aware), before zfs_glob_match().
+ * upper case (Unicode-aware), before zfs_glob_match().  A pattern that
+ * cannot be normalized is EINVAL; a name that cannot be is matched as
+ * stored, and counted in find_normfail.
  *
  * innvl: {
  *     "find_pattern" -> string
  *     (optional) "find_flags" -> uint64_t (ZFS_FIND_CASEFOLD)
  *     (optional) "find_cursor" -> uint64_t, from the last call's outnvl
  *     (optional) "find_zapcursor" -> uint64_t, likewise
- *     (optional) "find_maxobjs" -> uint64_t, objects to look at
+ *     (optional) "find_budget" -> uint64_t, objects + entries to look at
  *     (optional) "find_maxmatch" -> uint64_t, matches to return
  *     (optional) "find_endobj" -> uint64_t, stop before this object
  * }
@@ -5021,6 +5036,9 @@ zfs_ioc_ddt_prune(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
  *     "find_obj" -> uint64_t array, each match's object
  *     "find_type" -> uint8_t array, each match's DT_* type
  *     "find_name" -> string array, each match's name
+ *     "find_errobj" -> uint64_t array, objects that could not be read
+ *     "find_errno" -> uint64_t array, the error for each of those
+ *     "find_normfail" -> uint64_t, names matched without normalizing
  *     "find_scanned" -> uint64_t, objects looked at in this call
  *     "find_maxobj" -> uint64_t, all object numbers are below this
  *     (unless done) "find_cursor" -> uint64_t
@@ -5032,17 +5050,22 @@ static const zfs_ioc_key_t zfs_keys_find[] = {
 	{ZFS_FIND_FLAGS,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{ZFS_FIND_CURSOR,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{ZFS_FIND_ZAPCURSOR,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
-	{ZFS_FIND_MAXOBJS,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{ZFS_FIND_BUDGET,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{ZFS_FIND_MAXMATCH,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 	{ZFS_FIND_ENDOBJ,	DATA_TYPE_UINT64,	ZK_OPTIONAL},
 };
 
-#define	ZFS_FIND_MAXOBJS_DEFAULT	(64 * 1024)
+#define	ZFS_FIND_BUDGET_DEFAULT		(256 * 1024)
+#define	ZFS_FIND_BUDGET_LIMIT		(4 * 1024 * 1024)
 #define	ZFS_FIND_MAXMATCH_DEFAULT	4096
 #define	ZFS_FIND_MAXMATCH_LIMIT		(64 * 1024)
+#define	ZFS_FIND_MAXERR			64
 #define	ZFS_FIND_NAMEBUF		(ZAP_MAXNAMELEN_NEW * 4)
 
-/* normalize s into buf as normflags say; s itself if nothing to do */
+/*
+ * Normalize s into buf as normflags says, or return s itself when there
+ * is nothing to do.  Returns NULL if s cannot be normalized.
+ */
 static const char *
 zfs_find_prep(const char *s, char *buf, int normflags)
 {
@@ -5056,7 +5079,7 @@ zfs_find_prep(const char *s, char *buf, int normflags)
 	    normflags | U8_TEXTPREP_IGNORE_NULL | U8_TEXTPREP_IGNORE_INVALID,
 	    U8_UNICODE_LATEST, &err);
 	if (err != 0)
-		return (s);
+		return (NULL);
 	buf[ZFS_FIND_NAMEBUF - 1 - outlen] = '\0';
 	return (buf);
 }
@@ -5068,13 +5091,16 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 	const char *pat;
 	uint64_t flags = 0, obj = 0, zcur = 0, norm = 0;
 	uint64_t endobj = UINT64_MAX, maxobj;
-	dnode_t *mdn;
-	uint64_t maxobjs = ZFS_FIND_MAXOBJS_DEFAULT;
+	uint64_t budget = ZFS_FIND_BUDGET_DEFAULT;
 	uint64_t maxmatch = ZFS_FIND_MAXMATCH_DEFAULT;
-	uint64_t n = 0, scanned = 0, *dirobjs, *objs;
+	uint64_t n = 0, nerr = 0, scanned = 0, work = 0, normfail = 0;
+	uint64_t *dirobjs, *objs, *errobjs, *errnos;
 	uint8_t *types;
 	char **names, *patbuf, *namebuf;
 	zap_attribute_t *za;
+	dsl_pool_t *dp;
+	dsl_dataset_t *ds;
+	dnode_t *mdn;
 	objset_t *os;
 	boolean_t done = B_FALSE, stopped_in_dir = B_FALSE;
 	int normflags, globflags = 0, error;
@@ -5082,21 +5108,32 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_FLAGS, &flags);
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_CURSOR, &obj);
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_ZAPCURSOR, &zcur);
-	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_MAXOBJS, &maxobjs);
+	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_BUDGET, &budget);
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_MAXMATCH, &maxmatch);
 	(void) nvlist_lookup_uint64(innvl, ZFS_FIND_ENDOBJ, &endobj);
 	if ((flags & ~ZFS_FIND_CASEFOLD) != 0 ||
 	    strlen(pattern) >= ZAP_MAXNAMELEN_NEW)
 		return (SET_ERROR(EINVAL));
-	maxobjs = MAX(maxobjs, 1);
+	budget = MIN(MAX(budget, 1), ZFS_FIND_BUDGET_LIMIT);
 	maxmatch = MIN(MAX(maxmatch, 1), ZFS_FIND_MAXMATCH_LIMIT);
 
-	if ((error = dmu_objset_hold_flags(dsname, B_TRUE, FTAG, &os)) != 0)
+	/* a long hold, as dmu_diff() takes, so the pool lock can go */
+	if ((error = dsl_pool_hold(dsname, FTAG, &dp)) != 0)
 		return (error);
-	if (dmu_objset_type(os) != DMU_OST_ZFS) {
-		dmu_objset_rele_flags(os, B_TRUE, FTAG);
-		return (SET_ERROR(EINVAL));
+	error = dsl_dataset_hold_flags(dp, dsname, DS_HOLD_FLAG_DECRYPT, FTAG,
+	    &ds);
+	if (error != 0) {
+		dsl_pool_rele(dp, FTAG);
+		return (error);
 	}
+	if ((error = dmu_objset_from_ds(ds, &os)) != 0 ||
+	    dmu_objset_type(os) != DMU_OST_ZFS) {
+		dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT, FTAG);
+		dsl_pool_rele(dp, FTAG);
+		return (error != 0 ? error : SET_ERROR(EINVAL));
+	}
+	dsl_dataset_long_hold(ds, FTAG);
+	dsl_pool_rele(dp, FTAG);
 
 	/* every object lives in the meta-dnode's blocks */
 	mdn = DMU_META_DNODE(os);
@@ -5117,56 +5154,92 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 	objs = kmem_alloc(maxmatch * sizeof (uint64_t), KM_SLEEP);
 	types = kmem_alloc(maxmatch * sizeof (uint8_t), KM_SLEEP);
 	names = kmem_zalloc(maxmatch * sizeof (char *), KM_SLEEP);
+	errobjs = kmem_alloc(ZFS_FIND_MAXERR * sizeof (uint64_t), KM_SLEEP);
+	errnos = kmem_alloc(ZFS_FIND_MAXERR * sizeof (uint64_t), KM_SLEEP);
 	za = zap_attribute_long_alloc();
-	pat = zfs_find_prep(pattern, patbuf, normflags);
+	if ((pat = zfs_find_prep(pattern, patbuf, normflags)) == NULL) {
+		error = SET_ERROR(EINVAL);
+		goto out;
+	}
 
-	/* obj is the next object to look at; 0, the meta-dnode, is no dir */
+	/* obj is the next object to look at; 0 is the meta-dnode */
+	if (obj == 0)
+		obj = 1;
 	for (;;) {
 		dmu_object_info_t doi;
-		zap_cursor_t zc;
+		uint64_t resume = zcur;
+		int err;
 
 		if (obj >= endobj) {
 			done = B_TRUE;
 			break;
 		}
-		if (scanned >= maxobjs || n >= maxmatch)
+		/* work is 0 on the first object: every call makes progress */
+		if (work >= budget || n >= maxmatch || nerr == ZFS_FIND_MAXERR)
 			break;
-		if ((scanned & 1023) == 1023 && issig()) {
+		work++;
+		if ((work & 1023) == 0 && issig()) {
 			error = SET_ERROR(EINTR);
 			break;
 		}
+		/* a saved ZAP cursor belongs to the first object only */
+		zcur = 0;
 
-		if (dmu_object_info(os, obj, &doi) == 0 &&
-		    doi.doi_type == DMU_OT_DIRECTORY_CONTENTS) {
-			if (zcur != 0)
-				zap_cursor_init_serialized(&zc, os, obj, zcur);
+		err = dmu_object_info(os, obj, &doi);
+		if (err == 0 && doi.doi_type == DMU_OT_DIRECTORY_CONTENTS) {
+			zap_cursor_t zc;
+			uint64_t entries = 0;
+
+			if (resume != 0)
+				zap_cursor_init_serialized(&zc, os, obj,
+				    resume);
 			else
 				zap_cursor_init(&zc, os, obj);
-			zcur = 0;
-			for (; zap_cursor_retrieve(&zc, za) == 0;
-			    zap_cursor_advance(&zc)) {
-				const char *nm = zfs_find_prep(za->za_name,
-				    namebuf, normflags);
+			while ((err = zap_cursor_retrieve(&zc, za)) == 0) {
+				const char *nm;
 				uint64_t de = za->za_first_integer;
 
-				if (!zfs_glob_match(pat, nm, globflags))
-					continue;
-				if (n == maxmatch) {
+				/* stop before this entry, resume at it */
+				if (n >= maxmatch ||
+				    (work >= budget && entries > 0)) {
 					zcur = zap_cursor_serialize(&zc);
 					stopped_in_dir = B_TRUE;
 					break;
 				}
-				dirobjs[n] = obj;
-				objs[n] = ZFS_DIRENT_OBJ(de);
-				types[n] = ZFS_DIRENT_TYPE(de);
-				names[n] = spa_strdup(za->za_name);
-				n++;
+				entries++;
+				if ((++work & 1023) == 0 && issig()) {
+					error = SET_ERROR(EINTR);
+					break;
+				}
+
+				nm = zfs_find_prep(za->za_name, namebuf,
+				    normflags);
+				if (nm == NULL) {
+					nm = za->za_name;
+					normfail++;
+				}
+				if (zfs_glob_match(pat, nm, globflags)) {
+					dirobjs[n] = obj;
+					objs[n] = ZFS_DIRENT_OBJ(de);
+					types[n] = ZFS_DIRENT_TYPE(de);
+					names[n] = spa_strdup(za->za_name);
+					n++;
+				}
+				zap_cursor_advance(&zc);
 			}
 			zap_cursor_fini(&zc);
-			if (stopped_in_dir)
-				break;
+			if (err == ENOENT)
+				err = 0;
+		}
+		/* ENOENT: freed since dmu_object_next() found it */
+		if (err != 0 && err != ENOENT && error == 0) {
+			errobjs[nerr] = obj;
+			errnos[nerr] = err;
+			nerr++;
 		}
 		scanned++;
+		if (stopped_in_dir || error != 0)
+			break;
 
 		error = dmu_object_next(os, &obj, B_FALSE, 0);
 		if (error == ESRCH) {
@@ -5184,6 +5257,10 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 		fnvlist_add_uint8_array(outnvl, ZFS_FIND_TYPE, types, n);
 		fnvlist_add_string_array(outnvl, ZFS_FIND_NAME,
 		    (const char * const *)names, n);
+		fnvlist_add_uint64_array(outnvl, ZFS_FIND_ERROBJ, errobjs,
+		    nerr);
+		fnvlist_add_uint64_array(outnvl, ZFS_FIND_ERRNO, errnos, nerr);
+		fnvlist_add_uint64(outnvl, ZFS_FIND_NORMFAIL, normfail);
 		fnvlist_add_uint64(outnvl, ZFS_FIND_SCANNED, scanned);
 		fnvlist_add_uint64(outnvl, ZFS_FIND_MAXOBJ, maxobj);
 		if (!done)
@@ -5192,16 +5269,20 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 			fnvlist_add_uint64(outnvl, ZFS_FIND_ZAPCURSOR, zcur);
 	}
 
+out:
 	for (uint64_t i = 0; i < n; i++)
 		spa_strfree(names[i]);
 	zap_attribute_free(za);
+	kmem_free(errnos, ZFS_FIND_MAXERR * sizeof (uint64_t));
+	kmem_free(errobjs, ZFS_FIND_MAXERR * sizeof (uint64_t));
 	kmem_free(names, maxmatch * sizeof (char *));
 	kmem_free(types, maxmatch * sizeof (uint8_t));
 	kmem_free(objs, maxmatch * sizeof (uint64_t));
 	kmem_free(dirobjs, maxmatch * sizeof (uint64_t));
 	kmem_free(namebuf, ZFS_FIND_NAMEBUF);
 	kmem_free(patbuf, ZFS_FIND_NAMEBUF);
-	dmu_objset_rele_flags(os, B_TRUE, FTAG);
+	dsl_dataset_long_rele(ds, FTAG);
+	dsl_dataset_rele_flags(ds, DS_HOLD_FLAG_DECRYPT, FTAG);
 
 	return (error);
 }
