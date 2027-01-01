@@ -65,6 +65,10 @@ The pattern and the names are normalized according to the dataset's
 .Sy normalization
 property before they are compared.
 .Pp
+The hidden directories that hold extended attributes when
+.Sy xattr Ns = Ns Sy dir
+are not searched.
+.Pp
 A directory that cannot be read is reported and skipped, and the search goes
 on; the exit status is then 1.
 .Pp

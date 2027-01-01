@@ -4986,7 +4986,8 @@ zfs_ioc_ddt_prune(const char *poolname, nvlist_t *innvl, nvlist_t *outnvl)
  * glob-match each entry's name.  Returns the matches in batches; the
  * caller turns (directory, name) into a path, for example with
  * ZFS_IOC_OBJ_TO_PATH on the directory, which is reliable because
- * directories cannot be hard linked.
+ * directories cannot be hard linked.  The hidden extended attribute
+ * directories of xattr=dir are skipped.
  *
  * Like "zfs diff" this shows every name regardless of directory
  * permissions, so it uses the same "diff" permission.  Like zfs diff
@@ -5097,6 +5098,7 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 	uint64_t *dirobjs, *objs, *errobjs, *errnos;
 	uint8_t *types;
 	char **names, *patbuf, *namebuf;
+	sa_attr_type_t *sa_table = NULL;
 	zap_attribute_t *za;
 	dsl_pool_t *dp;
 	dsl_dataset_t *ds;
@@ -5147,6 +5149,9 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 		normflags |= U8_TEXTPREP_TOUPPER;
 		globflags |= ZFS_GLOB_CASEFOLD;
 	}
+	/* without it, xattr dirs cannot be told apart, so are walked */
+	if (zfs_obj_sa_table(os, &sa_table) != 0)
+		sa_table = NULL;
 
 	patbuf = kmem_alloc(ZFS_FIND_NAMEBUF, KM_SLEEP);
 	namebuf = kmem_alloc(ZFS_FIND_NAMEBUF, KM_SLEEP);
@@ -5167,6 +5172,7 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 		obj = 1;
 	for (;;) {
 		dmu_object_info_t doi;
+		boolean_t xattrdir = B_FALSE;
 		uint64_t resume = zcur;
 		int err;
 
@@ -5186,7 +5192,14 @@ zfs_ioc_find(const char *dsname, nvlist_t *innvl, nvlist_t *outnvl)
 		zcur = 0;
 
 		err = dmu_object_info(os, obj, &doi);
-		if (err == 0 && doi.doi_type == DMU_OT_DIRECTORY_CONTENTS) {
+		/* if the flags cannot be read, walk it as a directory */
+		if (err == 0 && doi.doi_type == DMU_OT_DIRECTORY_CONTENTS &&
+		    sa_table != NULL &&
+		    zfs_obj_is_xattrdir(os, sa_table, obj, &xattrdir) != 0)
+			xattrdir = B_FALSE;
+
+		if (err == 0 && doi.doi_type == DMU_OT_DIRECTORY_CONTENTS &&
+		    !xattrdir) {
 			zap_cursor_t zc;
 			uint64_t entries = 0;
 
