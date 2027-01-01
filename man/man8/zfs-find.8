@@ -21,7 +21,7 @@
 .Sh SYNOPSIS
 .Nm zfs
 .Cm find
-.Op Fl cHi
+.Op Fl 0cHi
 .Op Fl j Ar threads
 .Ar filesystem Ns | Ns Ar snapshot
 .Ar pattern
@@ -71,6 +71,7 @@ are not searched.
 .Pp
 A directory that cannot be read is reported and skipped, and the search goes
 on; the exit status is then 1.
+An encrypted dataset can only be searched with its key loaded.
 .Pp
 On a file system in use, entries created, removed or renamed during the search
 may or may not be printed.
@@ -82,6 +83,10 @@ of its directories, so it requires the
 permission; see
 .Xr zfs-allow 8 .
 .Bl -tag -width "-j threads"
+.It Fl 0
+End each path with a NUL character instead of a newline, for names that
+contain newlines, as with
+.Nm find Fl print0 .
 .It Fl c
 Print only the number of matches.
 .It Fl H

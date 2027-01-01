@@ -393,7 +393,7 @@ get_usage(zfs_help_t idx)
 		return ("\tdiff [-FHth] <snapshot> "
 		    "[snapshot|filesystem]\n");
 	case HELP_FIND:
-		return ("\tfind [-cHi] [-j threads] <filesystem|snapshot> "
+		return ("\tfind [-0cHi] [-j threads] <filesystem|snapshot> "
 		    "<pattern>\n");
 	case HELP_BOOKMARK:
 		return ("\tbookmark [-r] <snapshot|bookmark> "
@@ -8164,7 +8164,7 @@ zfs_do_unshare(int argc, char **argv)
 }
 
 /*
- * zfs find [-cHi] [-j threads] <filesystem|snapshot> <pattern>
+ * zfs find [-0cHi] [-j threads] <filesystem|snapshot> <pattern>
  *
  * Print every entry whose name matches the glob pattern, by walking the
  * dataset's directories in the kernel (ZFS_IOC_FIND) rather than
@@ -8172,6 +8172,7 @@ zfs_do_unshare(int argc, char **argv)
  * snapshot, its .zfs/snapshot directory) unless -H is given; an
  * unmounted dataset gives "dataset:path".  Needs the "diff" permission.
  *
+ *	-0	end each path with a NUL instead of a newline
  *	-c	print only the number of matches
  *	-H	print paths relative to the dataset root
  *	-i	match case-insensitively
@@ -8320,6 +8321,7 @@ zfs_do_find(int argc, char **argv)
 	boolean_t relative = B_FALSE, readerr = B_FALSE;
 	uint64_t nmatch = 0, lastdir = UINT64_MAX, maxobj, chunk;
 	uint64_t normfail = 0;
+	char eol = '\n';
 	char *fsname, *atp, *mntpnt = NULL, *prefix = NULL;
 	char dirpath[MAXPATHLEN * 2] = "";
 	find_job_t fj = { 0 };
@@ -8330,8 +8332,11 @@ zfs_do_find(int argc, char **argv)
 	int nthreads = (int)MIN(MAX(ncpu, 1), 8);
 	int c, err = 0;
 
-	while ((c = getopt(argc, argv, "cHij:")) != -1) {
+	while ((c = getopt(argc, argv, "0cHij:")) != -1) {
 		switch (c) {
+		case '0':
+			eol = '\0';
+			break;
 		case 'c':
 			fj.fj_count_only = B_TRUE;
 			break;
@@ -8370,6 +8375,16 @@ zfs_do_find(int argc, char **argv)
 	if ((atp = strchr(fsname, '@')) != NULL)
 		*atp = '\0';
 	if ((zhp = zfs_open(g_zfs, fsname, ZFS_TYPE_FILESYSTEM)) == NULL) {
+		free(fsname);
+		return (1);
+	}
+	/* the names are encrypted too: say why rather than EACCES */
+	if (zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION) != ZIO_CRYPT_OFF &&
+	    zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS) !=
+	    ZFS_KEYSTATUS_AVAILABLE) {
+		(void) fprintf(stderr, "cannot search '%s': encryption key "
+		    "not loaded\n", fj.fj_dsname);
+		zfs_close(zhp);
 		free(fsname);
 		return (1);
 	}
@@ -8455,8 +8470,8 @@ zfs_do_find(int argc, char **argv)
 				lastdir = fc->fc_dirobjs[j];
 			}
 			if (err == 0)
-				(void) printf("%s%s/%s\n", prefix, dirpath,
-				    fc->fc_names[j]);
+				(void) printf("%s%s/%s%c", prefix, dirpath,
+				    fc->fc_names[j], eol);
 			free(fc->fc_names[j]);
 		}
 		free(fc->fc_names);
