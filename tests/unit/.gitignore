@@ -4,6 +4,7 @@
 /test_fletcher
 /test_zap
 /test_namecheck
+/test_glob
 /test_btree
 /test_sha2
 /test_cityhash

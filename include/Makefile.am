@@ -14,6 +14,7 @@ COMMON_H = \
 	zfs_crrd.h \
 	zfs_deleg.h \
 	zfs_fletcher.h \
+	zfs_glob.h \
 	zfs_namecheck.h \
 	zfs_prop.h \
 	zfs_valstr.h \

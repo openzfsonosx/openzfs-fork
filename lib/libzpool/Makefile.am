@@ -66,6 +66,7 @@ nodist_libzpool_la_SOURCES = \
 	module/zcommon/zfs_fletcher_sse.c \
 	module/zcommon/zfs_fletcher_superscalar.c \
 	module/zcommon/zfs_fletcher_superscalar4.c \
+	module/zcommon/zfs_glob.c \
 	module/zcommon/zfs_namecheck.c \
 	module/zcommon/zfs_prop.c \
 	module/zcommon/zfs_valstr.c \

@@ -17,6 +17,7 @@ libunit_la_SOURCES = \
 UNIT_TESTS = \
 	%D%/test_zap \
 	%D%/test_namecheck \
+	%D%/test_glob \
 	%D%/test_btree \
 	%D%/test_fletcher \
 	%D%/test_sha2 \
@@ -66,6 +67,19 @@ nodist_%C%_test_namecheck_SOURCES = \
 %C%_test_namecheck_LDADD = \
 	libspl.la \
 	libunit.la
+
+
+%C%_test_glob_CFLAGS = $(AM_CFLAGS)
+
+nodist_%C%_test_glob_SOURCES = \
+	module/zcommon/zfs_glob.c
+
+%C%_test_glob_SOURCES = \
+	%D%/test_glob.c
+
+%C%_test_glob_LDADD = \
+	libunit.la \
+	libspl.la
 
 
 %C%_test_btree_CFLAGS = $(AM_CFLAGS)

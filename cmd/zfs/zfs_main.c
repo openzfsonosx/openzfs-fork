@@ -59,6 +59,7 @@
 
 #include <libzfs.h>
 #include <libzfs_core.h>
+#include <sys/zfs_ioctl.h>
 #include <zfs_prop.h>
 #include <zfs_deleg.h>
 #include <libzutil.h>
@@ -102,6 +103,7 @@ static int zfs_do_hold(int argc, char **argv);
 static int zfs_do_holds(int argc, char **argv);
 static int zfs_do_release(int argc, char **argv);
 static int zfs_do_diff(int argc, char **argv);
+static int zfs_do_find(int argc, char **argv);
 static int zfs_do_bookmark(int argc, char **argv);
 static int zfs_do_channel_program(int argc, char **argv);
 static int zfs_do_load_key(int argc, char **argv);
@@ -158,6 +160,7 @@ typedef enum {
 	HELP_HOLDS,
 	HELP_RELEASE,
 	HELP_DIFF,
+	HELP_FIND,
 	HELP_BOOKMARK,
 	HELP_CHANNEL_PROGRAM,
 	HELP_LOAD_KEY,
@@ -201,6 +204,7 @@ static zfs_command_t command_table[] = {
 	{ "rename",	zfs_do_rename,		HELP_RENAME		},
 	{ "bookmark",	zfs_do_bookmark,	HELP_BOOKMARK		},
 	{ "diff",	zfs_do_diff,		HELP_DIFF		},
+	{ "find",	zfs_do_find,		HELP_FIND		},
 	{ NULL },
 	{ "list",	zfs_do_list,		HELP_LIST		},
 	{ NULL },
@@ -388,6 +392,9 @@ get_usage(zfs_help_t idx)
 	case HELP_DIFF:
 		return ("\tdiff [-FHth] <snapshot> "
 		    "[snapshot|filesystem]\n");
+	case HELP_FIND:
+		return ("\tfind [-0cHi] [-j threads] <filesystem|snapshot> "
+		    "<pattern>\n");
 	case HELP_BOOKMARK:
 		return ("\tbookmark [-r] <snapshot|bookmark> "
 		    "<newbookmark>\n");
@@ -8154,6 +8161,651 @@ static int
 zfs_do_unshare(int argc, char **argv)
 {
 	return (unshare_unmount(OP_SHARE, argc, argv));
+}
+
+/*
+ * zfs find [-0cHi] [-j threads] <filesystem|snapshot> <pattern>
+ *
+ * Print every entry whose name matches the glob pattern, by walking the
+ * dataset's directories in the kernel (ZFS_IOC_FIND) rather than
+ * through the VFS.  Paths are prefixed with the mountpoint (for a
+ * snapshot, its .zfs/snapshot directory) unless -H is given; an
+ * unmounted dataset gives "dataset:path".  Needs the "diff" permission.
+ *
+ *	-0	end each path with a NUL instead of a newline
+ *	-c	print only the number of matches
+ *	-H	print paths relative to the dataset root
+ *	-i	match case-insensitively
+ *	-j	walk with this many threads (default: CPUs, at most 8)
+ *
+ * The object range is cut into chunks that the threads take in turn.
+ * Each reply from the kernel is queued on its chunk, and the chunks
+ * are printed in order, each reply as soon as it arrives for the chunk
+ * being printed, so the output streams in the same order whatever the
+ * number of threads.  What waits to be printed is bounded: the chunk
+ * being printed can have FIND_QUEUE_MAX replies waiting, and the other
+ * chunks FIND_QUEUED_BYTES between them; past that their threads wait,
+ * so a slow reader slows the walk instead of filling memory.
+ *
+ * Paths are built from the (parent, name) of every directory entry the
+ * walk returns, not looked up per directory, which for a wide parent
+ * would scan it each time.  A directory whose entry has not been
+ * returned yet, by any thread (its parent has a higher object number,
+ * as after moving many directories into a new one), has its parent
+ * read on its own, once for all its children; only if that fails is it
+ * looked up.
+ */
+#define	FIND_QUEUE_MAX		4
+#define	FIND_QUEUED_BYTES	(32 << 20)
+
+/* one reply from the kernel */
+typedef struct find_batch {
+	struct find_batch *fb_next;
+	nvlist_t	*fb_res;
+	size_t		fb_size;
+	boolean_t	fb_mapped;	/* its directories are in the map */
+} find_batch_t;
+
+typedef struct find_chunk {
+	uint64_t	fc_start;
+	uint64_t	fc_end;
+	find_batch_t	*fc_head;	/* replies not printed yet */
+	find_batch_t	**fc_tail;
+	size_t		fc_nqueued;
+	int		fc_err;
+	boolean_t	fc_done;	/* no more replies will come */
+} find_chunk_t;
+
+typedef struct find_job {
+	const char	*fj_dsname;
+	const char	*fj_pattern;
+	uint64_t	fj_flags;
+	find_chunk_t	*fj_chunks;
+	size_t		fj_nchunks;
+	pthread_mutex_t	fj_lock;	/* everything below, and the queues */
+	size_t		fj_next;	/* next chunk to hand out */
+	size_t		fj_printing;	/* chunk being printed */
+	size_t		fj_queued;	/* bytes waiting in other chunks */
+	boolean_t	fj_abort;
+	pthread_cond_t	fj_cv;		/* a reply came, or a chunk ended */
+	pthread_cond_t	fj_wcv;		/* something was printed */
+} find_job_t;
+
+/* a directory: its entry in its parent, and once known, its path */
+typedef struct find_dir {
+	uint64_t	fd_obj;		/* 0: free slot */
+	uint64_t	fd_parent;	/* with fd_name, or from its own walk */
+	char		*fd_name;	/* not owned: in fm_dbufs */
+	char		*fd_path;	/* below the root; "" for the root */
+	boolean_t	fd_scanned;	/* read on its own for its entries */
+} find_dir_t;
+
+typedef struct find_dirmap {
+	find_dir_t	*fm_tab;
+	size_t		fm_size;	/* a power of 2 */
+	size_t		fm_count;
+	const char	*fm_dsname;
+	uint64_t	fm_rootobj;
+	char		**fm_dbufs;	/* the packed names pointed into */
+	size_t		fm_ndbufs;
+} find_dirmap_t;
+
+static find_dir_t *
+find_dirmap_slot(find_dirmap_t *fm, uint64_t obj)
+{
+	size_t mask = fm->fm_size - 1;
+	size_t i = (size_t)(obj * 0x9E3779B97F4A7C15ULL) & mask;
+
+	while (fm->fm_tab[i].fd_obj != 0 && fm->fm_tab[i].fd_obj != obj)
+		i = (i + 1) & mask;
+	return (&fm->fm_tab[i]);
+}
+
+/* the entry for obj, added empty if new */
+static find_dir_t *
+find_dirmap_get(find_dirmap_t *fm, uint64_t obj)
+{
+	find_dir_t *fd;
+
+	if (2 * (fm->fm_count + 1) > fm->fm_size) {
+		find_dir_t *old = fm->fm_tab;
+		size_t osize = fm->fm_size;
+
+		fm->fm_size = MAX(osize * 2, 1024);
+		fm->fm_tab = safe_malloc(fm->fm_size * sizeof (find_dir_t));
+		for (size_t i = 0; i < osize; i++)
+			if (old[i].fd_obj != 0)
+				*find_dirmap_slot(fm, old[i].fd_obj) = old[i];
+		free(old);
+	}
+	fd = find_dirmap_slot(fm, obj);
+	if (fd->fd_obj == 0) {
+		fd->fd_obj = obj;
+		fm->fm_count++;
+	}
+	return (fd);
+}
+
+static void
+find_dirmap_free(find_dirmap_t *fm)
+{
+	for (size_t i = 0; i < fm->fm_size; i++)
+		free(fm->fm_tab[i].fd_path);
+	free(fm->fm_tab);
+	for (size_t i = 0; i < fm->fm_ndbufs; i++)
+		free(fm->fm_dbufs[i]);
+	free(fm->fm_dbufs);
+}
+
+/* add a reply's directory entries and walked directories to the map */
+static void
+find_map_reply(find_dirmap_t *fm, nvlist_t *res)
+{
+	uint64_t *dp, *dobj, *wobj, *wpar;
+	uint8_t *dnames;
+	uint_t nd, nd2, dlen, nw, nw2;
+	char *dbuf;
+
+	if (nvlist_lookup_uint64_array(res, ZFS_FIND_DIR_PARENT, &dp,
+	    &nd) != 0)
+		return;
+	dobj = fnvlist_lookup_uint64_array(res, ZFS_FIND_DIR_OBJ, &nd2);
+	dnames = fnvlist_lookup_uint8_array(res, ZFS_FIND_DIR_NAME, &dlen);
+	VERIFY3U(nd, ==, nd2);
+	if (nd > 0) {
+		/* one copy of the packed names, pointed into */
+		dbuf = safe_malloc(dlen);
+		memcpy(dbuf, dnames, dlen);
+		fm->fm_dbufs = safe_realloc(fm->fm_dbufs,
+		    (fm->fm_ndbufs + 1) * sizeof (char *));
+		fm->fm_dbufs[fm->fm_ndbufs++] = dbuf;
+	}
+	for (uint_t i = 0, off = 0; i < nd; i++) {
+		find_dir_t *fd = find_dirmap_get(fm, dobj[i]);
+
+		VERIFY3U(off, <, dlen);
+		/* renamed meanwhile: keep the first seen */
+		if (fd->fd_name == NULL && fd->fd_path == NULL) {
+			fd->fd_parent = dp[i];
+			fd->fd_name = dbuf + off;
+		}
+		off += strlen(dbuf + off) + 1;
+	}
+	if (nvlist_lookup_uint64_array(res, ZFS_FIND_WALK_OBJ, &wobj,
+	    &nw) != 0)
+		return;
+	wpar = fnvlist_lookup_uint64_array(res, ZFS_FIND_WALK_PARENT, &nw2);
+	VERIFY3U(nw, ==, nw2);
+	for (uint_t i = 0; i < nw; i++) {
+		find_dir_t *fd = find_dirmap_get(fm, wobj[i]);
+
+		if (fd->fd_name == NULL && fd->fd_parent == 0)
+			fd->fd_parent = wpar[i];
+	}
+}
+
+/*
+ * Read directory obj on its own, matching nothing, to map its entries
+ * (and its own parent).  Returns whether that worked.
+ */
+static boolean_t
+find_scan_dir(find_dirmap_t *fm, uint64_t obj)
+{
+	nvlist_t *args = fnvlist_alloc();
+	boolean_t ok = B_FALSE;
+
+	find_dirmap_get(fm, obj)->fd_scanned = B_TRUE;
+	fnvlist_add_uint64(args, ZFS_FIND_FLAGS, ZFS_FIND_DIRS);
+	fnvlist_add_uint64(args, ZFS_FIND_CURSOR, obj);
+	fnvlist_add_uint64(args, ZFS_FIND_ENDOBJ, obj + 1);
+	for (;;) {
+		nvlist_t *res = NULL;
+		uint64_t cursor, zcur;
+
+		/* no name is empty, so "" matches nothing */
+		if (lzc_find(fm->fm_dsname, "", args, &res) != 0) {
+			fnvlist_free(res);
+			break;
+		}
+		find_map_reply(fm, res);
+		if (nvlist_lookup_uint64(res, ZFS_FIND_CURSOR, &cursor) != 0) {
+			fnvlist_free(res);
+			ok = B_TRUE;
+			break;
+		}
+		fnvlist_add_uint64(args, ZFS_FIND_CURSOR, cursor);
+		if (nvlist_lookup_uint64(res, ZFS_FIND_ZAPCURSOR, &zcur) == 0)
+			fnvlist_add_uint64(args, ZFS_FIND_ZAPCURSOR, zcur);
+		else
+			(void) nvlist_remove_all(args, ZFS_FIND_ZAPCURSOR);
+		fnvlist_free(res);
+	}
+	fnvlist_free(args);
+	return (ok);
+}
+
+/* a directory's path in dsname, or "/<0x...>" if it has none */
+static void
+find_dir_path(const char *dsname, uint64_t obj, char *buf, size_t len)
+{
+	zfs_cmd_t zc = {"\0"};
+
+	(void) strlcpy(zc.zc_name, dsname, sizeof (zc.zc_name));
+	zc.zc_obj = obj;
+	if (zfs_ioctl(g_zfs, ZFS_IOC_OBJ_TO_PATH, &zc) == 0)
+		(void) strlcpy(buf, strcmp(zc.zc_value, "/") == 0 ? "" :
+		    zc.zc_value, len);
+	else
+		(void) snprintf(buf, len, "/<0x%llx>", (u_longlong_t)obj);
+}
+
+/*
+ * A directory's path below the root, from the (parent, name) entries
+ * the walk has returned so far.  If its entry has not been returned,
+ * read its parent on its own, which maps the entries of all the
+ * parent's subdirectories at once; first read the directory itself if
+ * even its parent is not known.  Only if that does not give the entry
+ * (as after a rename) is it looked up in the kernel, once.
+ */
+static const char *
+find_dir_resolve(find_dirmap_t *fm, uint64_t obj, int depth)
+{
+	find_dir_t *fd;
+
+	if (obj == fm->fm_rootobj)
+		return ("");
+	fd = find_dirmap_get(fm, obj);
+	if (fd->fd_path != NULL)
+		return (fd->fd_path);
+	if (fd->fd_name == NULL && depth < 256) {
+		if (fd->fd_parent == 0 && !fd->fd_scanned)
+			(void) find_scan_dir(fm, obj);
+		fd = find_dirmap_get(fm, obj);
+		if (fd->fd_name == NULL && fd->fd_parent != 0 &&
+		    !find_dirmap_get(fm, fd->fd_parent)->fd_scanned)
+			(void) find_scan_dir(fm, fd->fd_parent);
+		fd = find_dirmap_get(fm, obj);
+	}
+	if (fd->fd_name != NULL && depth < 256) {
+		uint64_t parent = fd->fd_parent;
+		char *name = fd->fd_name;
+		const char *pp;
+
+		/* the recursion may grow the table and move fd */
+		pp = find_dir_resolve(fm, parent, depth + 1);
+		fd = find_dirmap_get(fm, obj);
+		if (fd->fd_path == NULL &&
+		    asprintf(&fd->fd_path, "%s/%s", pp, name) == -1)
+			nomem();
+	} else {
+		char buf[MAXPATHLEN * 2];
+
+		find_dir_path(fm->fm_dsname, obj, buf, sizeof (buf));
+		fd = find_dirmap_get(fm, obj);
+		fd->fd_path = safe_strdup(buf);
+	}
+	return (fd->fd_path);
+}
+
+/* may this chunk's thread queue another reply?  under fj_lock */
+static boolean_t
+find_may_queue(find_job_t *fj, find_chunk_t *fc)
+{
+	if (fj->fj_abort)
+		return (B_TRUE);
+	if (fc == &fj->fj_chunks[fj->fj_printing])
+		return (fc->fc_nqueued < FIND_QUEUE_MAX);
+	return (fj->fj_queued < FIND_QUEUED_BYTES);
+}
+
+static int
+find_chunk_run(find_job_t *fj, find_chunk_t *fc)
+{
+	nvlist_t *args = fnvlist_alloc();
+	boolean_t more = B_TRUE;
+	int err = 0;
+
+	if (fj->fj_flags != 0)
+		fnvlist_add_uint64(args, ZFS_FIND_FLAGS, fj->fj_flags);
+	fnvlist_add_uint64(args, ZFS_FIND_CURSOR, fc->fc_start);
+	fnvlist_add_uint64(args, ZFS_FIND_ENDOBJ, fc->fc_end);
+
+	while (more) {
+		nvlist_t *res = NULL;
+		find_batch_t *fb;
+		uint64_t cursor, zcur;
+
+		if ((err = lzc_find(fj->fj_dsname, fj->fj_pattern, args,
+		    &res)) != 0) {
+			fnvlist_free(res);
+			break;
+		}
+		if (nvlist_lookup_uint64(res, ZFS_FIND_CURSOR, &cursor) == 0) {
+			fnvlist_add_uint64(args, ZFS_FIND_CURSOR, cursor);
+			if (nvlist_lookup_uint64(res, ZFS_FIND_ZAPCURSOR,
+			    &zcur) == 0)
+				fnvlist_add_uint64(args, ZFS_FIND_ZAPCURSOR,
+				    zcur);
+			else
+				(void) nvlist_remove_all(args,
+				    ZFS_FIND_ZAPCURSOR);
+		} else {
+			more = B_FALSE;
+		}
+
+		fb = safe_malloc(sizeof (find_batch_t));
+		fb->fb_next = NULL;
+		fb->fb_res = res;
+		fb->fb_size = fnvlist_size(res);
+		fb->fb_mapped = B_FALSE;
+
+		VERIFY0(pthread_mutex_lock(&fj->fj_lock));
+		while (!find_may_queue(fj, fc))
+			VERIFY0(pthread_cond_wait(&fj->fj_wcv, &fj->fj_lock));
+		*fc->fc_tail = fb;
+		fc->fc_tail = &fb->fb_next;
+		fc->fc_nqueued++;
+		if (fc != &fj->fj_chunks[fj->fj_printing])
+			fj->fj_queued += fb->fb_size;
+		if (fj->fj_abort)
+			more = B_FALSE;
+		VERIFY0(pthread_cond_broadcast(&fj->fj_cv));
+		VERIFY0(pthread_mutex_unlock(&fj->fj_lock));
+	}
+	fnvlist_free(args);
+	return (err);
+}
+
+static void *
+find_worker(void *arg)
+{
+	find_job_t *fj = arg;
+
+	VERIFY0(pthread_mutex_lock(&fj->fj_lock));
+	while (!fj->fj_abort && fj->fj_next < fj->fj_nchunks) {
+		find_chunk_t *fc = &fj->fj_chunks[fj->fj_next++];
+		int err;
+
+		VERIFY0(pthread_mutex_unlock(&fj->fj_lock));
+		err = find_chunk_run(fj, fc);
+		VERIFY0(pthread_mutex_lock(&fj->fj_lock));
+		fc->fc_err = err;
+		fc->fc_done = B_TRUE;
+		VERIFY0(pthread_cond_broadcast(&fj->fj_cv));
+	}
+	VERIFY0(pthread_mutex_unlock(&fj->fj_lock));
+	return (NULL);
+}
+
+static void
+find_batch_free(find_batch_t *fb)
+{
+	while (fb != NULL) {
+		find_batch_t *next = fb->fb_next;
+
+		fnvlist_free(fb->fb_res);
+		free(fb);
+		fb = next;
+	}
+}
+
+static int
+zfs_do_find(int argc, char **argv)
+{
+	boolean_t relative = B_FALSE, readerr = B_FALSE, count_only = B_FALSE;
+	uint64_t nmatch = 0, maxobj, rootobj, chunk, normfail = 0;
+	char *fsname, *atp, *mntpnt = NULL, *prefix = NULL;
+	char eol = '\n';
+	find_job_t fj = { 0 };
+	find_dirmap_t fm = { 0 };
+	pthread_t *tids;
+	nvlist_t *args, *res = NULL;
+	zfs_handle_t *zhp;
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int nthreads = (int)MIN(MAX(ncpu, 1), 8);
+	int c, err = 0;
+
+	while ((c = getopt(argc, argv, "0cHij:")) != -1) {
+		switch (c) {
+		case '0':
+			eol = '\0';
+			break;
+		case 'c':
+			count_only = B_TRUE;
+			break;
+		case 'H':
+			relative = B_TRUE;
+			break;
+		case 'i':
+			fj.fj_flags |= ZFS_FIND_CASEFOLD;
+			break;
+		case 'j':
+			nthreads = atoi(optarg);
+			if (nthreads < 1 || nthreads > 256) {
+				(void) fprintf(stderr, "invalid thread "
+				    "count '%s'\n", optarg);
+				usage(B_FALSE);
+			}
+			break;
+		default:
+			(void) fprintf(stderr,
+			    "invalid option '%c'\n", optopt);
+			usage(B_FALSE);
+		}
+	}
+	argc -= optind;
+	argv += optind;
+	if (argc != 2) {
+		(void) fprintf(stderr, "need a filesystem or "
+		    "snapshot, and a pattern\n");
+		usage(B_FALSE);
+	}
+	fj.fj_dsname = argv[0];
+	fj.fj_pattern = argv[1];
+	/* the paths are built from every directory entry */
+	if (!count_only)
+		fj.fj_flags |= ZFS_FIND_DIRS;
+
+	/* the mountpoint that paths hang off */
+	fsname = safe_strdup(fj.fj_dsname);
+	if ((atp = strchr(fsname, '@')) != NULL)
+		*atp = '\0';
+	if ((zhp = zfs_open(g_zfs, fsname, ZFS_TYPE_FILESYSTEM)) == NULL) {
+		free(fsname);
+		return (1);
+	}
+	/* the names are encrypted too: say why rather than EACCES */
+	if (zfs_prop_get_int(zhp, ZFS_PROP_ENCRYPTION) != ZIO_CRYPT_OFF &&
+	    zfs_prop_get_int(zhp, ZFS_PROP_KEYSTATUS) !=
+	    ZFS_KEYSTATUS_AVAILABLE) {
+		(void) fprintf(stderr, "cannot search '%s': encryption key "
+		    "not loaded\n", fj.fj_dsname);
+		zfs_close(zhp);
+		free(fsname);
+		return (1);
+	}
+	if (relative) {
+		prefix = safe_strdup("");
+	} else if (zfs_is_mounted(zhp, &mntpnt)) {
+		if (atp != NULL) {
+			if (asprintf(&prefix, "%s/.zfs/snapshot/%s",
+			    strcmp(mntpnt, "/") == 0 ? "" : mntpnt,
+			    atp + 1) == -1)
+				nomem();
+		} else {
+			prefix = safe_strdup(strcmp(mntpnt, "/") == 0 ?
+			    "" : mntpnt);
+		}
+		free(mntpnt);
+	} else if (asprintf(&prefix, "%s:", fj.fj_dsname) == -1) {
+		nomem();
+	}
+	zfs_close(zhp);
+	free(fsname);
+
+	/* a one-object call says how far the objects go, and the root */
+	args = fnvlist_alloc();
+	fnvlist_add_uint64(args, ZFS_FIND_BUDGET, 1);
+	fnvlist_add_uint64(args, ZFS_FIND_ENDOBJ, 1);
+	err = lzc_find(fj.fj_dsname, fj.fj_pattern, args, &res);
+	fnvlist_free(args);
+	if (err != 0) {
+		(void) fprintf(stderr, "cannot search '%s': %s\n",
+		    fj.fj_dsname, strerror(err));
+		fnvlist_free(res);
+		free(prefix);
+		return (1);
+	}
+	maxobj = fnvlist_lookup_uint64(res, ZFS_FIND_MAXOBJ);
+	rootobj = fnvlist_lookup_uint64(res, ZFS_FIND_ROOTOBJ);
+	fnvlist_free(res);
+	fm.fm_dsname = fj.fj_dsname;
+	fm.fm_rootobj = rootobj;
+
+	/* about 8 chunks a thread, so that busy and empty ranges even out */
+	chunk = MAX(maxobj / ((uint64_t)nthreads * 8), 4096);
+	fj.fj_nchunks = MAX((maxobj + chunk - 1) / chunk, 1);
+	fj.fj_chunks = safe_malloc(fj.fj_nchunks * sizeof (find_chunk_t));
+	for (size_t i = 0; i < fj.fj_nchunks; i++) {
+		fj.fj_chunks[i].fc_start = i * chunk;
+		fj.fj_chunks[i].fc_end = (i == fj.fj_nchunks - 1) ?
+		    UINT64_MAX : (i + 1) * chunk;
+		fj.fj_chunks[i].fc_tail = &fj.fj_chunks[i].fc_head;
+	}
+	VERIFY0(pthread_mutex_init(&fj.fj_lock, NULL));
+	VERIFY0(pthread_cond_init(&fj.fj_cv, NULL));
+	VERIFY0(pthread_cond_init(&fj.fj_wcv, NULL));
+
+	nthreads = (int)MIN((size_t)nthreads, fj.fj_nchunks);
+	tids = safe_malloc(nthreads * sizeof (pthread_t));
+	for (int t = 0; t < nthreads; t++)
+		VERIFY0(pthread_create(&tids[t], NULL, find_worker, &fj));
+
+	/*
+	 * Print the chunks in order, each reply as it comes.  Before each
+	 * round, add the directories of every reply queued so far, in any
+	 * chunk, to the map.
+	 */
+	for (size_t i = 0; i < fj.fj_nchunks && err == 0; ) {
+		find_chunk_t *fc = &fj.fj_chunks[i];
+		find_batch_t *list;
+		boolean_t cdone;
+
+		VERIFY0(pthread_mutex_lock(&fj.fj_lock));
+		while (fc->fc_head == NULL && !fc->fc_done)
+			VERIFY0(pthread_cond_wait(&fj.fj_cv, &fj.fj_lock));
+		for (size_t k = i; !count_only && k < fj.fj_next; k++) {
+			for (find_batch_t *fb = fj.fj_chunks[k].fc_head;
+			    fb != NULL; fb = fb->fb_next)
+				if (!fb->fb_mapped) {
+					find_map_reply(&fm, fb->fb_res);
+					fb->fb_mapped = B_TRUE;
+				}
+		}
+		list = fc->fc_head;
+		fc->fc_head = NULL;
+		fc->fc_tail = &fc->fc_head;
+		fc->fc_nqueued = 0;
+		cdone = fc->fc_done;
+		if (cdone && i + 1 < fj.fj_nchunks) {
+			/* the next chunk's replies no longer count */
+			find_chunk_t *nc = &fj.fj_chunks[i + 1];
+
+			for (find_batch_t *fb = nc->fc_head; fb != NULL;
+			    fb = fb->fb_next)
+				fj.fj_queued -= fb->fb_size;
+			fj.fj_printing = i + 1;
+		}
+		VERIFY0(pthread_cond_broadcast(&fj.fj_wcv));
+		VERIFY0(pthread_mutex_unlock(&fj.fj_lock));
+
+		for (find_batch_t *fb = list; fb != NULL; fb = fb->fb_next) {
+			nvlist_t *res = fb->fb_res;
+			uint64_t *dirobjs, *errobjs, *errends, *errnos;
+			uint64_t lastdir = UINT64_MAX;
+			const char *dirpath = "";
+			char **names;
+			uint_t n, n2, ne, ne2, ne3;
+
+			dirobjs = fnvlist_lookup_uint64_array(res,
+			    ZFS_FIND_DIROBJ, &n);
+			VERIFY0(nvlist_lookup_string_array(res, ZFS_FIND_NAME,
+			    &names, &n2));
+			errobjs = fnvlist_lookup_uint64_array(res,
+			    ZFS_FIND_ERROBJ, &ne);
+			errends = fnvlist_lookup_uint64_array(res,
+			    ZFS_FIND_ERREND, &ne2);
+			errnos = fnvlist_lookup_uint64_array(res,
+			    ZFS_FIND_ERRNO, &ne3);
+			VERIFY(n == n2 && ne == ne2 && ne == ne3);
+			nmatch += n;
+			normfail += fnvlist_lookup_uint64(res,
+			    ZFS_FIND_NORMFAIL);
+
+			for (uint_t j = 0; j < ne; j++) {
+				readerr = B_TRUE;
+				if (errends[j] == errobjs[j] + 1) {
+					(void) fprintf(stderr, "zfs find: "
+					    "cannot read '%s%s': %s\n", prefix,
+					    find_dir_resolve(&fm, errobjs[j],
+					    0), strerror((int)errnos[j]));
+				} else {
+					(void) fprintf(stderr, "zfs find: "
+					    "cannot read objects %llu-%llu of "
+					    "'%s': %s\n",
+					    (u_longlong_t)errobjs[j],
+					    (u_longlong_t)errends[j] - 1,
+					    fj.fj_dsname,
+					    strerror((int)errnos[j]));
+				}
+			}
+			for (uint_t j = 0; !count_only && j < n; j++) {
+				/* a directory's matches come together */
+				if (dirobjs[j] != lastdir) {
+					dirpath = find_dir_resolve(&fm,
+					    dirobjs[j], 0);
+					lastdir = dirobjs[j];
+				}
+				(void) printf("%s%s/%s%c", prefix, dirpath,
+				    names[j], eol);
+			}
+		}
+		find_batch_free(list);
+
+		if (cdone) {
+			if (fc->fc_err != 0) {
+				err = fc->fc_err;
+				(void) fprintf(stderr, "cannot search '%s': "
+				    "%s\n", fj.fj_dsname, strerror(err));
+			}
+			i++;
+		}
+	}
+	/* on an error, stop the other threads */
+	VERIFY0(pthread_mutex_lock(&fj.fj_lock));
+	fj.fj_abort = B_TRUE;
+	VERIFY0(pthread_cond_broadcast(&fj.fj_wcv));
+	VERIFY0(pthread_mutex_unlock(&fj.fj_lock));
+	for (int t = 0; t < nthreads; t++)
+		VERIFY0(pthread_join(tids[t], NULL));
+	free(tids);
+	for (size_t i = 0; i < fj.fj_nchunks; i++)
+		find_batch_free(fj.fj_chunks[i].fc_head);
+
+	if (err == 0 && count_only)
+		(void) printf("%llu\n", (u_longlong_t)nmatch);
+	if (normfail > 0)
+		(void) fprintf(stderr, "zfs find: %llu names could not be "
+		    "normalized, and were matched as stored\n",
+		    (u_longlong_t)normfail);
+
+	find_dirmap_free(&fm);
+	VERIFY0(pthread_cond_destroy(&fj.fj_wcv));
+	VERIFY0(pthread_cond_destroy(&fj.fj_cv));
+	VERIFY0(pthread_mutex_destroy(&fj.fj_lock));
+	free(fj.fj_chunks);
+	free(prefix);
+	return (err != 0 || readerr);
 }
 
 static int

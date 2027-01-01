@@ -263,6 +263,7 @@ zfs_SOURCES = \
 	../../../zcommon/zfs_fletcher.c \
 	../../../zcommon/zfs_fletcher_superscalar.c \
 	../../../zcommon/zfs_fletcher_superscalar4.c \
+	../../../zcommon/zfs_glob.c \
 	../../../zcommon/zfs_namecheck.c \
 	../../../zcommon/zfs_prop.c \
 	../../../zcommon/zpool_prop.c \

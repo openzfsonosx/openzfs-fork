@@ -82,6 +82,43 @@ zfs_release_sa_handle(sa_handle_t *hdl, dmu_buf_t *db, const void *tag)
 }
 
 /*
+ * The SA attribute table for osp, for zfs_obj_dir_info().
+ */
+int
+zfs_obj_sa_table(objset_t *osp, sa_attr_type_t **sa_table)
+{
+	return (zfs_sa_setup(osp, sa_table));
+}
+
+/*
+ * For directory object obj: whether it is the hidden extended attribute
+ * directory of some file or directory (xattr=dir), rather than a
+ * directory in the tree, and its parent.
+ */
+int
+zfs_obj_dir_info(objset_t *osp, sa_attr_type_t *sa_table, uint64_t obj,
+    boolean_t *is_xattrdir, uint64_t *parentp)
+{
+	sa_bulk_attr_t bulk[2];
+	sa_handle_t *hdl;
+	dmu_buf_t *db;
+	uint64_t pflags, parent;
+	int count = 0, error;
+
+	if ((error = zfs_grab_sa_handle(osp, obj, &hdl, &db, FTAG)) != 0)
+		return (error);
+	SA_ADD_BULK_ATTR(bulk, count, sa_table[ZPL_FLAGS], NULL, &pflags, 8);
+	SA_ADD_BULK_ATTR(bulk, count, sa_table[ZPL_PARENT], NULL, &parent, 8);
+	error = sa_bulk_lookup(hdl, bulk, count);
+	zfs_release_sa_handle(hdl, db, FTAG);
+	if (error == 0) {
+		*is_xattrdir = (pflags & ZFS_XATTR) != 0;
+		*parentp = parent;
+	}
+	return (error);
+}
+
+/*
  * Given an object number, return its parent object number and whether
  * or not the object is an extended attribute directory.
  */

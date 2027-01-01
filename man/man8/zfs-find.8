@@ -1,0 +1,133 @@
+.\" SPDX-License-Identifier: CDDL-1.0
+.\"
+.\" This file and its contents are supplied under the terms of the
+.\" Common Development and Distribution License ("CDDL"), version 1.0.
+.\" You may only use this file in accordance with the terms of version
+.\" 1.0 of the CDDL.
+.\"
+.\" A full copy of the text of the CDDL should have accompanied this
+.\" source.  A copy of the CDDL is also available via the Internet at
+.\" https://opensource.org/license/CDDL-1.0.
+.\"
+.\" Copyright (c) 2026 by Joergen Lundman. All rights reserved.
+.\"
+.Dd December 31, 2026
+.Dt ZFS-FIND 8
+.Os
+.
+.Sh NAME
+.Nm zfs-find
+.Nd find entries in a ZFS dataset by name
+.Sh SYNOPSIS
+.Nm zfs
+.Cm find
+.Op Fl 0cHi
+.Op Fl j Ar threads
+.Ar filesystem Ns | Ns Ar snapshot
+.Ar pattern
+.
+.Sh DESCRIPTION
+Print the path of every file, directory and other entry in
+.Ar filesystem
+or
+.Ar snapshot
+whose name matches the shell-style
+.Ar pattern .
+Like
+.Nm find Fl name ,
+the pattern matches the last component of each path only.
+.Pp
+The directories are read in the kernel in object order, not through the
+file system, so this is much faster than
+.Xr find 1 ,
+and it works on a dataset that is not mounted.
+Paths are printed starting with the mountpoint, or for a snapshot with its
+.Pa .zfs/snapshot/ Ns Ar name
+directory.
+For a dataset that is not mounted, each path starts with
+.Ar dataset Ns Sy \&: .
+The order of the output is not that of
+.Xr find 1 ,
+but it does not depend on the number of threads.
+.Pp
+The pattern may use
+.Sy * ,
+.Sy \&? ,
+bracket expressions such as
+.Sy [a-z]
+or
+.Sy [!0-9] ,
+and
+.Sy \e
+to quote the next character.
+Ranges compare Unicode code points, as in the C locale.
+The pattern and the names are normalized according to the dataset's
+.Sy normalization
+property before they are compared.
+.Pp
+The hidden directories that hold extended attributes when
+.Sy xattr Ns = Ns Sy dir
+are not searched.
+.Pp
+A directory that cannot be read is reported and skipped, and the search goes
+on; so is a range of objects whose dnodes cannot be read, by object number.
+The exit status is then 1.
+An encrypted dataset can only be searched with its key loaded.
+.Pp
+On a file system in use, entries created, removed or renamed during the search
+may or may not be printed.
+Search a snapshot for a consistent result.
+.Pp
+While a file system, rather than a snapshot, is being searched,
+.Nm zfs Cm rollback
+of it and an incremental
+.Nm zfs Cm receive
+into it fail, as the dataset is busy.
+On a dataset that backups are received into, search its most recent snapshot
+instead.
+.Pp
+Every name in the dataset is visible to this command, whatever the permissions
+of its directories, so it requires the
+.Sy diff
+permission; see
+.Xr zfs-allow 8 .
+.Bl -tag -width "-j threads"
+.It Fl 0
+End each path with a NUL character instead of a newline, for names that
+contain newlines, as with
+.Nm find Fl print0 .
+.It Fl c
+Print only the number of matches.
+.It Fl H
+Print paths relative to the root of the dataset.
+.It Fl i
+Match without regard to case.
+.It Fl j Ar threads
+Search with this many threads.
+The default is the number of CPUs, at most 8.
+.El
+.
+.Sh EXAMPLES
+.Ss Example 1 : No Finding files by name
+.Bd -literal -compact -offset Ds
+.No # Nm zfs Cm find Ar tank/home Ar '*.plist'
+/tank/home/jr/Library/Preferences/com.example.app.plist
+\&...
+.Ed
+.
+.Ss Example 2 : No Counting matches in a snapshot, ignoring case
+.Bd -literal -compact -offset Ds
+.No # Nm zfs Cm find Fl ci Ar tank/home@monday Ar 'readme*'
+42
+.Ed
+.
+.Ss Example 3 : No Letting a user search without root
+.Bd -literal -compact -offset Ds
+.No # Nm zfs Cm allow Ar backup Sy diff Ar tank/home
+.No $ Nm zfs Cm find Ar tank/home Ar '*.core'
+.Ed
+.
+.Sh SEE ALSO
+.Xr find 1 ,
+.Xr zfs-allow 8 ,
+.Xr zfs-diff 8

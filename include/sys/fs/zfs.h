@@ -1759,6 +1759,7 @@ typedef enum zfs_ioc {
 	ZFS_IOC_POOL_PREFETCH,			/* 0x5a58 */
 	ZFS_IOC_DDT_PRUNE,			/* 0x5a59 */
 	ZFS_IOC_POOL_CONDENSE,			/* 0x5a5a */
+	ZFS_IOC_FIND,				/* 0x5a5b */
 
 	/*
 	 * Per-platform (Optional) - 8/128 numbers reserved.
@@ -2053,6 +2054,37 @@ typedef enum {
  */
 #define	DDT_PRUNE_UNIT		"ddt_prune_unit"
 #define	DDT_PRUNE_AMOUNT	"ddt_prune_amount"
+
+/*
+ * The following are names used when invoking ZFS_IOC_FIND.
+ */
+#define	ZFS_FIND_PATTERN	"find_pattern"
+#define	ZFS_FIND_FLAGS		"find_flags"
+#define	ZFS_FIND_CURSOR		"find_cursor"
+#define	ZFS_FIND_ZAPCURSOR	"find_zapcursor"
+#define	ZFS_FIND_BUDGET		"find_budget"
+#define	ZFS_FIND_MAXMATCH	"find_maxmatch"
+#define	ZFS_FIND_ENDOBJ		"find_endobj"
+#define	ZFS_FIND_MAXOBJ		"find_maxobj"
+#define	ZFS_FIND_DIROBJ		"find_dirobj"
+#define	ZFS_FIND_OBJ		"find_obj"
+#define	ZFS_FIND_TYPE		"find_type"
+#define	ZFS_FIND_NAME		"find_name"
+#define	ZFS_FIND_SCANNED	"find_scanned"
+#define	ZFS_FIND_DIR_PARENT	"find_dir_parent"
+#define	ZFS_FIND_DIR_OBJ	"find_dir_obj"
+#define	ZFS_FIND_DIR_NAME	"find_dir_name"
+#define	ZFS_FIND_ROOTOBJ	"find_rootobj"
+#define	ZFS_FIND_WALK_OBJ	"find_walk_obj"
+#define	ZFS_FIND_WALK_PARENT	"find_walk_parent"
+#define	ZFS_FIND_ERROBJ		"find_errobj"
+#define	ZFS_FIND_ERREND		"find_errend"
+#define	ZFS_FIND_ERRNO		"find_errno"
+#define	ZFS_FIND_NORMFAIL	"find_normfail"
+
+/* ZFS_FIND_FLAGS */
+#define	ZFS_FIND_CASEFOLD	0x1	/* case-insensitive match */
+#define	ZFS_FIND_DIRS		0x2	/* also return every dir entry */
 
 /*
  * Flags for ZFS_IOC_VDEV_SET_STATE

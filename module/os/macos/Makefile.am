@@ -325,6 +325,7 @@ zcommon_SRCS = \
 	%D%/../../zcommon/zfs_fletcher.c \
 	%D%/../../zcommon/zfs_fletcher_superscalar.c \
 	%D%/../../zcommon/zfs_fletcher_superscalar4.c \
+	%D%/../../zcommon/zfs_glob.c \
 	%D%/../../zcommon/zfs_namecheck.c \
 	%D%/../../zcommon/zfs_prop.c \
 	%D%/../../zcommon/zpool_prop.c \
