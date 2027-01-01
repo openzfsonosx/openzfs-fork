@@ -5243,38 +5243,29 @@ zfs_vnop_getxattr(struct vnop_getxattr_args *ap)
 		return (ENOTSUP);
 
 	/*
-	 * We need to do some special work on the finderinfo xattr in XNU.
-	 * So it is better to read it into local memory, modify and copyout
-	 * at the end. "resid" is set if we are going to read the value in,
-	 * ie, not the a_uio == NULL case to read the size required.
+	 * FinderInfo is always read into local memory, also when only the
+	 * size is asked for (a_uio == NULL): like HFS, an empty FinderInfo
+	 * does not exist, and the size probe must agree with the read.
+	 * The caller's buffer must hold 32 bytes; a larger one is fine.
+	 * Existence is decided first, so a missing one is always ENOATTR.
 	 */
-	if (resid &&
-		memcmp(XATTR_FINDERINFO_NAME, ap->a_name,
-			sizeof (XATTR_FINDERINFO_NAME)) == 0) {
-
-		/* Must be 32 bytes */
-		if (resid != sizeof (emptyfinfo)) {
-			return (ERANGE);
-		}
+	if (memcmp(XATTR_FINDERINFO_NAME, ap->a_name,
+	    sizeof (XATTR_FINDERINFO_NAME)) == 0) {
 
 		iov.iov_base = (void *)local_finderinfo;
-		iov.iov_len = resid;
+		iov.iov_len = sizeof (local_finderinfo);
 
 		zfs_uio_iovec_init(&local_uio, &iov, 1, 0, UIO_SYSSPACE,
-		    resid, 0);
+		    sizeof (local_finderinfo), 0);
 
 		is_finderinfo = B_TRUE;
 	}
-
 
 	error = zpl_xattr_get(vp, ap->a_name,
 	    is_finderinfo ? &local_uio : uio, &retsize, cr);
 
 	if (error != 0)
 		return (error);
-
-	if (ap->a_size)
-		*ap->a_size = retsize;
 
 	if (is_finderinfo) {
 
@@ -5283,14 +5274,24 @@ zfs_vnop_getxattr(struct vnop_getxattr_args *ap)
 
 		/* If FinderInfo is empty > it doesn't exist */
 		if (memcmp(emptyfinfo, local_finderinfo,
-		    sizeof (emptyfinfo)) == 0) {
-			error = ENOATTR;
-		} else {
-			error = zfs_uiomove(local_finderinfo, resid,
-			    UIO_READ, uio);
+		    sizeof (emptyfinfo)) == 0)
+			return (SET_ERROR(ENOATTR));
+
+		retsize = sizeof (local_finderinfo);
+		if (ap->a_uio != NULL) {
+			if (zfs_uio_offset(uio) != 0)
+				return (SET_ERROR(EINVAL));
+			if (resid < sizeof (local_finderinfo))
+				return (SET_ERROR(ERANGE));
+			error = zfs_uiomove(local_finderinfo,
+			    sizeof (local_finderinfo), UIO_READ, uio);
+			if (error != 0)
+				return (error);
 		}
 	}
 
+	if (ap->a_size)
+		*ap->a_size = retsize;
 
 	dprintf("%s: return 0 size %ld\n", __func__, retsize);
 
