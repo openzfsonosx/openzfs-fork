@@ -177,8 +177,8 @@ extern "C" {
 
 extern int zfs_obj_to_path(objset_t *osp, uint64_t obj, char *buf, int len);
 extern int zfs_obj_sa_table(objset_t *osp, sa_attr_type_t **sa_table);
-extern int zfs_obj_is_xattrdir(objset_t *osp, sa_attr_type_t *sa_table,
-    uint64_t obj, boolean_t *is_xattrdir);
+extern int zfs_obj_dir_info(objset_t *osp, sa_attr_type_t *sa_table,
+    uint64_t obj, boolean_t *is_xattrdir, uint64_t *parentp);
 extern int zfs_obj_to_pobj(objset_t *osp, sa_handle_t *hdl,
     sa_attr_type_t *sa_table, uint64_t *pobjp, int *is_xattrdir);
 extern int zfs_get_zplprop(objset_t *os, zfs_prop_t prop, uint64_t *value);

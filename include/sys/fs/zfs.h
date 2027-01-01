@@ -2075,7 +2075,10 @@ typedef enum {
 #define	ZFS_FIND_DIR_OBJ	"find_dir_obj"
 #define	ZFS_FIND_DIR_NAME	"find_dir_name"
 #define	ZFS_FIND_ROOTOBJ	"find_rootobj"
+#define	ZFS_FIND_WALK_OBJ	"find_walk_obj"
+#define	ZFS_FIND_WALK_PARENT	"find_walk_parent"
 #define	ZFS_FIND_ERROBJ		"find_errobj"
+#define	ZFS_FIND_ERREND		"find_errend"
 #define	ZFS_FIND_ERRNO		"find_errno"
 #define	ZFS_FIND_NORMFAIL	"find_normfail"
 
