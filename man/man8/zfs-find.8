@@ -70,12 +70,21 @@ The hidden directories that hold extended attributes when
 are not searched.
 .Pp
 A directory that cannot be read is reported and skipped, and the search goes
-on; the exit status is then 1.
+on; so is a range of objects whose dnodes cannot be read, by object number.
+The exit status is then 1.
 An encrypted dataset can only be searched with its key loaded.
 .Pp
 On a file system in use, entries created, removed or renamed during the search
 may or may not be printed.
 Search a snapshot for a consistent result.
+.Pp
+While a file system, rather than a snapshot, is being searched,
+.Nm zfs Cm rollback
+of it and an incremental
+.Nm zfs Cm receive
+into it fail, as the dataset is busy.
+On a dataset that backups are received into, search its most recent snapshot
+instead.
 .Pp
 Every name in the dataset is visible to this command, whatever the permissions
 of its directories, so it requires the
