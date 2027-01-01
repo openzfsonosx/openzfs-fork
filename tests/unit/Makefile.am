@@ -78,8 +78,8 @@ nodist_%C%_test_glob_SOURCES = \
 	%D%/test_glob.c
 
 %C%_test_glob_LDADD = \
-	libspl.la \
-	libunit.la
+	libunit.la \
+	libspl.la
 
 
 %C%_test_btree_CFLAGS = $(AM_CFLAGS)

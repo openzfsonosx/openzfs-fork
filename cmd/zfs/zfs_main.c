@@ -8627,20 +8627,21 @@ zfs_do_find(int argc, char **argv)
 	if (relative) {
 		prefix = safe_strdup("");
 	} else if (zfs_is_mounted(zhp, &mntpnt)) {
-		if (atp != NULL)
-			(void) asprintf(&prefix, "%s/.zfs/snapshot/%s",
-			    strcmp(mntpnt, "/") == 0 ? "" : mntpnt, atp + 1);
-		else
+		if (atp != NULL) {
+			if (asprintf(&prefix, "%s/.zfs/snapshot/%s",
+			    strcmp(mntpnt, "/") == 0 ? "" : mntpnt,
+			    atp + 1) == -1)
+				nomem();
+		} else {
 			prefix = safe_strdup(strcmp(mntpnt, "/") == 0 ?
 			    "" : mntpnt);
+		}
 		free(mntpnt);
-	} else {
-		(void) asprintf(&prefix, "%s:", fj.fj_dsname);
+	} else if (asprintf(&prefix, "%s:", fj.fj_dsname) == -1) {
+		nomem();
 	}
 	zfs_close(zhp);
 	free(fsname);
-	if (prefix == NULL)
-		nomem();
 
 	/* a one-object call says how far the objects go, and the root */
 	args = fnvlist_alloc();
