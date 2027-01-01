@@ -8178,22 +8178,36 @@ zfs_do_unshare(int argc, char **argv)
  *	-i	match case-insensitively
  *	-j	walk with this many threads (default: CPUs, at most 8)
  *
- * The object range is cut into chunks that the threads take in turn;
- * each chunk's matches are kept and printed in chunk order, so the
- * output is the same whatever the number of threads.
+ * The object range is cut into chunks that the threads take in turn.
+ * Each chunk is printed once it and every chunk before it are done, so
+ * the output streams in the same order whatever the number of threads;
+ * only chunks that finish early wait in memory.  Paths are built from
+ * the (parent, name) of every directory entry the walk returns, not
+ * looked up per directory, which for a wide parent would scan it each
+ * time; only a directory whose parent lies in a later chunk is looked
+ * up, once.
  */
 typedef struct find_chunk {
 	uint64_t	fc_start;
 	uint64_t	fc_end;
-	uint64_t	*fc_dirobjs;
+	uint64_t	*fc_dirobjs;	/* matches: directory, name */
 	char		**fc_names;
 	size_t		fc_n;
 	size_t		fc_cap;
+	uint64_t	*fc_dparents;	/* every directory entry seen */
+	uint64_t	*fc_dobjs;
+	char		**fc_dnames;	/* into the fc_dbufs */
+	size_t		fc_nd;
+	size_t		fc_dcap;
+	char		**fc_dbufs;	/* each call's packed names */
+	size_t		fc_ndbufs;
 	uint64_t	*fc_errobjs;	/* objects that could not be read */
 	uint64_t	*fc_errnos;
 	size_t		fc_nerr;
 	uint64_t	fc_normfail;	/* names matched without normalizing */
 	int		fc_err;
+	boolean_t	fc_done;	/* under fj_lock */
+	boolean_t	fc_mapped;	/* its directories are in the map */
 } find_chunk_t;
 
 typedef struct find_job {
@@ -8205,12 +8219,137 @@ typedef struct find_job {
 	size_t		fj_nchunks;
 	size_t		fj_next;	/* next chunk to hand out */
 	pthread_mutex_t	fj_lock;
+	pthread_cond_t	fj_cv;		/* a chunk is done */
 } find_job_t;
+
+/* a directory: its entry in its parent, and once known, its path */
+typedef struct find_dir {
+	uint64_t	fd_obj;		/* 0: free slot */
+	uint64_t	fd_parent;
+	char		*fd_name;	/* not owned: in a chunk's fc_dbufs */
+	char		*fd_path;	/* below the root; "" for the root */
+} find_dir_t;
+
+typedef struct find_dirmap {
+	find_dir_t	*fm_tab;
+	size_t		fm_size;	/* a power of 2 */
+	size_t		fm_count;
+} find_dirmap_t;
+
+static find_dir_t *
+find_dirmap_slot(find_dirmap_t *fm, uint64_t obj)
+{
+	size_t mask = fm->fm_size - 1;
+	size_t i = (size_t)(obj * 0x9E3779B97F4A7C15ULL) & mask;
+
+	while (fm->fm_tab[i].fd_obj != 0 && fm->fm_tab[i].fd_obj != obj)
+		i = (i + 1) & mask;
+	return (&fm->fm_tab[i]);
+}
+
+/* the entry for obj, added empty if new */
+static find_dir_t *
+find_dirmap_get(find_dirmap_t *fm, uint64_t obj)
+{
+	find_dir_t *fd;
+
+	if (2 * (fm->fm_count + 1) > fm->fm_size) {
+		find_dir_t *old = fm->fm_tab;
+		size_t osize = fm->fm_size;
+
+		fm->fm_size = MAX(osize * 2, 1024);
+		fm->fm_tab = safe_malloc(fm->fm_size * sizeof (find_dir_t));
+		for (size_t i = 0; i < osize; i++)
+			if (old[i].fd_obj != 0)
+				*find_dirmap_slot(fm, old[i].fd_obj) = old[i];
+		free(old);
+	}
+	fd = find_dirmap_slot(fm, obj);
+	if (fd->fd_obj == 0) {
+		fd->fd_obj = obj;
+		fm->fm_count++;
+	}
+	return (fd);
+}
+
+static void
+find_dirmap_free(find_dirmap_t *fm)
+{
+	for (size_t i = 0; i < fm->fm_size; i++)
+		free(fm->fm_tab[i].fd_path);
+	free(fm->fm_tab);
+}
+
+/* a directory's path in dsname, or "/<0x...>" if it has none */
+static void
+find_dir_path(const char *dsname, uint64_t obj, char *buf, size_t len)
+{
+	zfs_cmd_t zc = {"\0"};
+
+	(void) strlcpy(zc.zc_name, dsname, sizeof (zc.zc_name));
+	zc.zc_obj = obj;
+	if (zfs_ioctl(g_zfs, ZFS_IOC_OBJ_TO_PATH, &zc) == 0)
+		(void) strlcpy(buf, strcmp(zc.zc_value, "/") == 0 ? "" :
+		    zc.zc_value, len);
+	else
+		(void) snprintf(buf, len, "/<0x%llx>", (u_longlong_t)obj);
+}
+
+/*
+ * A directory's path below the root, from the (parent, name) entries
+ * the walk has returned so far.  A directory whose entry has not been
+ * seen yet (its parent is in a chunk not yet walked) is looked up in
+ * the kernel instead, once.
+ */
+static const char *
+find_dir_resolve(find_dirmap_t *fm, const char *dsname, uint64_t rootobj,
+    uint64_t obj, int depth)
+{
+	find_dir_t *fd;
+
+	if (obj == rootobj)
+		return ("");
+	fd = find_dirmap_get(fm, obj);
+	if (fd->fd_path != NULL)
+		return (fd->fd_path);
+	if (fd->fd_name != NULL && depth < 256) {
+		uint64_t parent = fd->fd_parent;
+		char *name = fd->fd_name;
+		const char *pp;
+
+		/* the recursion may grow the table and move fd */
+		pp = find_dir_resolve(fm, dsname, rootobj, parent, depth + 1);
+		fd = find_dirmap_get(fm, obj);
+		if (asprintf(&fd->fd_path, "%s/%s", pp, name) == -1)
+			nomem();
+	} else {
+		char buf[MAXPATHLEN * 2];
+
+		find_dir_path(dsname, obj, buf, sizeof (buf));
+		fd = find_dirmap_get(fm, obj);
+		fd->fd_path = safe_strdup(buf);
+	}
+	return (fd->fd_path);
+}
+
+static void
+find_grow(void **a, void **b, void **c, size_t want, size_t *cap,
+    size_t sa, size_t sb, size_t sc)
+{
+	if (want <= *cap)
+		return;
+	*cap = MAX(*cap * 2, want);
+	*a = safe_realloc(*a, *cap * sa);
+	*b = safe_realloc(*b, *cap * sb);
+	if (c != NULL)
+		*c = safe_realloc(*c, *cap * sc);
+}
 
 static void
 find_chunk_run(find_job_t *fj, find_chunk_t *fc)
 {
 	nvlist_t *args = fnvlist_alloc();
+	size_t ecap = 0;
 
 	if (fj->fj_flags != 0)
 		fnvlist_add_uint64(args, ZFS_FIND_FLAGS, fj->fj_flags);
@@ -8219,9 +8358,10 @@ find_chunk_run(find_job_t *fj, find_chunk_t *fc)
 
 	for (;;) {
 		nvlist_t *res = NULL;
-		uint64_t *dirobjs, *errobjs, *errnos, cursor, zcur;
-		char **names;
-		uint_t n, n2, ne, ne2;
+		uint64_t *dirobjs, *errobjs, *errnos, *dp, *dobj, cursor, zcur;
+		uint8_t *dnames;
+		char **names, *dbuf;
+		uint_t n, n2, ne, ne2, nd, nd2, dlen;
 
 		fc->fc_err = lzc_find(fj->fj_dsname, fj->fj_pattern, args,
 		    &res);
@@ -8237,16 +8377,12 @@ find_chunk_run(find_job_t *fj, find_chunk_t *fc)
 		    &ne);
 		errnos = fnvlist_lookup_uint64_array(res, ZFS_FIND_ERRNO, &ne2);
 		VERIFY3U(ne, ==, ne2);
-		if (ne > 0) {
-			fc->fc_errobjs = safe_realloc(fc->fc_errobjs,
-			    (fc->fc_nerr + ne) * sizeof (uint64_t));
-			fc->fc_errnos = safe_realloc(fc->fc_errnos,
-			    (fc->fc_nerr + ne) * sizeof (uint64_t));
-			memcpy(&fc->fc_errobjs[fc->fc_nerr], errobjs,
-			    ne * sizeof (uint64_t));
-			memcpy(&fc->fc_errnos[fc->fc_nerr], errnos,
-			    ne * sizeof (uint64_t));
-			fc->fc_nerr += ne;
+		find_grow((void **)&fc->fc_errobjs, (void **)&fc->fc_errnos,
+		    NULL, fc->fc_nerr + ne, &ecap, sizeof (uint64_t),
+		    sizeof (uint64_t), 0);
+		for (uint_t i = 0; i < ne; i++) {
+			fc->fc_errobjs[fc->fc_nerr] = errobjs[i];
+			fc->fc_errnos[fc->fc_nerr++] = errnos[i];
 		}
 		fc->fc_normfail += fnvlist_lookup_uint64(res,
 		    ZFS_FIND_NORMFAIL);
@@ -8254,17 +8390,37 @@ find_chunk_run(find_job_t *fj, find_chunk_t *fc)
 		if (fj->fj_count_only) {
 			fc->fc_n += n;
 		} else {
-			if (fc->fc_n + n > fc->fc_cap) {
-				fc->fc_cap = MAX(fc->fc_cap * 2, fc->fc_n + n);
-				fc->fc_dirobjs = safe_realloc(fc->fc_dirobjs,
-				    fc->fc_cap * sizeof (uint64_t));
-				fc->fc_names = safe_realloc(fc->fc_names,
-				    fc->fc_cap * sizeof (char *));
-			}
+			find_grow((void **)&fc->fc_dirobjs,
+			    (void **)&fc->fc_names, NULL, fc->fc_n + n,
+			    &fc->fc_cap, sizeof (uint64_t), sizeof (char *), 0);
 			for (uint_t i = 0; i < n; i++) {
 				fc->fc_dirobjs[fc->fc_n] = dirobjs[i];
-				fc->fc_names[fc->fc_n] = safe_strdup(names[i]);
-				fc->fc_n++;
+				fc->fc_names[fc->fc_n++] =
+				    safe_strdup(names[i]);
+			}
+			dp = fnvlist_lookup_uint64_array(res,
+			    ZFS_FIND_DIR_PARENT, &nd);
+			dobj = fnvlist_lookup_uint64_array(res,
+			    ZFS_FIND_DIR_OBJ, &nd2);
+			dnames = fnvlist_lookup_uint8_array(res,
+			    ZFS_FIND_DIR_NAME, &dlen);
+			VERIFY3U(nd, ==, nd2);
+			find_grow((void **)&fc->fc_dparents,
+			    (void **)&fc->fc_dobjs, (void **)&fc->fc_dnames,
+			    fc->fc_nd + nd, &fc->fc_dcap, sizeof (uint64_t),
+			    sizeof (uint64_t), sizeof (char *));
+			/* one copy of the packed names, pointed into */
+			dbuf = safe_malloc(MAX(dlen, 1));
+			memcpy(dbuf, dnames, dlen);
+			fc->fc_dbufs = safe_realloc(fc->fc_dbufs,
+			    (fc->fc_ndbufs + 1) * sizeof (char *));
+			fc->fc_dbufs[fc->fc_ndbufs++] = dbuf;
+			for (uint_t i = 0, off = 0; i < nd; i++) {
+				VERIFY3U(off, <, dlen);
+				fc->fc_dparents[fc->fc_nd] = dp[i];
+				fc->fc_dobjs[fc->fc_nd] = dobj[i];
+				fc->fc_dnames[fc->fc_nd++] = dbuf + off;
+				off += strlen(dbuf + off) + 1;
 			}
 		}
 
@@ -8296,35 +8452,24 @@ find_worker(void *arg)
 		if (i >= fj->fj_nchunks)
 			break;
 		find_chunk_run(fj, &fj->fj_chunks[i]);
+		VERIFY0(pthread_mutex_lock(&fj->fj_lock));
+		fj->fj_chunks[i].fc_done = B_TRUE;
+		VERIFY0(pthread_cond_broadcast(&fj->fj_cv));
+		VERIFY0(pthread_mutex_unlock(&fj->fj_lock));
 	}
 	return (NULL);
-}
-
-/* a directory's path in dsname, or "/<0x...>" if it has none */
-static void
-find_dir_path(const char *dsname, uint64_t obj, char *buf, size_t len)
-{
-	zfs_cmd_t zc = {"\0"};
-
-	(void) strlcpy(zc.zc_name, dsname, sizeof (zc.zc_name));
-	zc.zc_obj = obj;
-	if (zfs_ioctl(g_zfs, ZFS_IOC_OBJ_TO_PATH, &zc) == 0)
-		(void) strlcpy(buf, strcmp(zc.zc_value, "/") == 0 ? "" :
-		    zc.zc_value, len);
-	else
-		(void) snprintf(buf, len, "/<0x%llx>", (u_longlong_t)obj);
 }
 
 static int
 zfs_do_find(int argc, char **argv)
 {
 	boolean_t relative = B_FALSE, readerr = B_FALSE;
-	uint64_t nmatch = 0, lastdir = UINT64_MAX, maxobj, chunk;
-	uint64_t normfail = 0;
-	char eol = '\n';
+	uint64_t nmatch = 0, maxobj, rootobj, chunk, normfail = 0;
 	char *fsname, *atp, *mntpnt = NULL, *prefix = NULL;
-	char dirpath[MAXPATHLEN * 2] = "";
+	char eol = '\n';
 	find_job_t fj = { 0 };
+	find_dirmap_t fm = { 0 };
+	boolean_t *done;
 	pthread_t *tids;
 	nvlist_t *args, *res = NULL;
 	zfs_handle_t *zhp;
@@ -8369,6 +8514,9 @@ zfs_do_find(int argc, char **argv)
 	}
 	fj.fj_dsname = argv[0];
 	fj.fj_pattern = argv[1];
+	/* the paths are built from every directory entry */
+	if (!fj.fj_count_only)
+		fj.fj_flags |= ZFS_FIND_DIRS;
 
 	/* the mountpoint that paths hang off */
 	fsname = safe_strdup(fj.fj_dsname);
@@ -8406,7 +8554,7 @@ zfs_do_find(int argc, char **argv)
 	if (prefix == NULL)
 		nomem();
 
-	/* a one-object call says how far the objects go */
+	/* a one-object call says how far the objects go, and the root */
 	args = fnvlist_alloc();
 	fnvlist_add_uint64(args, ZFS_FIND_BUDGET, 1);
 	fnvlist_add_uint64(args, ZFS_FIND_ENDOBJ, 1);
@@ -8420,30 +8568,65 @@ zfs_do_find(int argc, char **argv)
 		return (1);
 	}
 	maxobj = fnvlist_lookup_uint64(res, ZFS_FIND_MAXOBJ);
+	rootobj = fnvlist_lookup_uint64(res, ZFS_FIND_ROOTOBJ);
 	fnvlist_free(res);
 
 	/* about 8 chunks a thread, so that busy and empty ranges even out */
 	chunk = MAX(maxobj / ((uint64_t)nthreads * 8), 4096);
-	fj.fj_nchunks = (maxobj + chunk - 1) / chunk;
-	fj.fj_chunks = safe_malloc(MAX(fj.fj_nchunks, 1) *
-	    sizeof (find_chunk_t));
+	fj.fj_nchunks = MAX((maxobj + chunk - 1) / chunk, 1);
+	fj.fj_chunks = safe_malloc(fj.fj_nchunks * sizeof (find_chunk_t));
 	for (size_t i = 0; i < fj.fj_nchunks; i++) {
 		fj.fj_chunks[i].fc_start = i * chunk;
 		fj.fj_chunks[i].fc_end = (i == fj.fj_nchunks - 1) ?
 		    UINT64_MAX : (i + 1) * chunk;
 	}
+	done = safe_malloc(fj.fj_nchunks * sizeof (boolean_t));
 	VERIFY0(pthread_mutex_init(&fj.fj_lock, NULL));
+	VERIFY0(pthread_cond_init(&fj.fj_cv, NULL));
 
-	nthreads = (int)MIN((size_t)nthreads, MAX(fj.fj_nchunks, 1));
+	nthreads = (int)MIN((size_t)nthreads, fj.fj_nchunks);
 	tids = safe_malloc(nthreads * sizeof (pthread_t));
 	for (int t = 0; t < nthreads; t++)
 		VERIFY0(pthread_create(&tids[t], NULL, find_worker, &fj));
-	for (int t = 0; t < nthreads; t++)
-		VERIFY0(pthread_join(tids[t], NULL));
-	free(tids);
 
+	/*
+	 * Print each chunk once it and all before it are done, so that the
+	 * output streams in the same order for any -j.  First add the
+	 * directories of every chunk done so far to the map.
+	 */
 	for (size_t i = 0; i < fj.fj_nchunks; i++) {
 		find_chunk_t *fc = &fj.fj_chunks[i];
+		uint64_t lastdir = UINT64_MAX;
+		const char *dirpath = "";
+
+		VERIFY0(pthread_mutex_lock(&fj.fj_lock));
+		while (!fc->fc_done)
+			VERIFY0(pthread_cond_wait(&fj.fj_cv, &fj.fj_lock));
+		for (size_t k = 0; k < fj.fj_nchunks; k++)
+			done[k] = fj.fj_chunks[k].fc_done;
+		VERIFY0(pthread_mutex_unlock(&fj.fj_lock));
+
+		for (size_t k = 0; k < fj.fj_nchunks; k++) {
+			find_chunk_t *dc = &fj.fj_chunks[k];
+
+			if (!done[k] || dc->fc_mapped)
+				continue;
+			for (size_t j = 0; j < dc->fc_nd; j++) {
+				find_dir_t *fd = find_dirmap_get(&fm,
+				    dc->fc_dobjs[j]);
+
+				/* renamed meanwhile: keep the first seen */
+				if (fd->fd_name == NULL &&
+				    fd->fd_path == NULL) {
+					fd->fd_parent = dc->fc_dparents[j];
+					fd->fd_name = dc->fc_dnames[j];
+				}
+			}
+			free(dc->fc_dparents);
+			free(dc->fc_dobjs);
+			free(dc->fc_dnames);
+			dc->fc_mapped = B_TRUE;
+		}
 
 		if (fc->fc_err != 0 && err == 0) {
 			err = fc->fc_err;
@@ -8453,20 +8636,17 @@ zfs_do_find(int argc, char **argv)
 		nmatch += fc->fc_n;
 		normfail += fc->fc_normfail;
 		for (size_t j = 0; j < fc->fc_nerr; j++) {
-			char path[MAXPATHLEN * 2];
-
-			find_dir_path(fj.fj_dsname, fc->fc_errobjs[j], path,
-			    sizeof (path));
 			(void) fprintf(stderr, "zfs find: cannot read "
-			    "'%s%s': %s\n", prefix, path,
+			    "'%s%s': %s\n", prefix, find_dir_resolve(&fm,
+			    fj.fj_dsname, rootobj, fc->fc_errobjs[j], 0),
 			    strerror((int)fc->fc_errnos[j]));
 			readerr = B_TRUE;
 		}
 		for (size_t j = 0; !fj.fj_count_only && j < fc->fc_n; j++) {
-			/* a directory's matches come together: cache one */
+			/* a directory's matches come together */
 			if (fc->fc_dirobjs[j] != lastdir) {
-				find_dir_path(fj.fj_dsname, fc->fc_dirobjs[j],
-				    dirpath, sizeof (dirpath));
+				dirpath = find_dir_resolve(&fm, fj.fj_dsname,
+				    rootobj, fc->fc_dirobjs[j], 0);
 				lastdir = fc->fc_dirobjs[j];
 			}
 			if (err == 0)
@@ -8479,6 +8659,10 @@ zfs_do_find(int argc, char **argv)
 		free(fc->fc_errobjs);
 		free(fc->fc_errnos);
 	}
+	for (int t = 0; t < nthreads; t++)
+		VERIFY0(pthread_join(tids[t], NULL));
+	free(tids);
+
 	if (err == 0 && fj.fj_count_only)
 		(void) printf("%llu\n", (u_longlong_t)nmatch);
 	if (normfail > 0)
@@ -8486,6 +8670,14 @@ zfs_do_find(int argc, char **argv)
 		    "normalized, and were matched as stored\n",
 		    (u_longlong_t)normfail);
 
+	find_dirmap_free(&fm);
+	for (size_t i = 0; i < fj.fj_nchunks; i++) {
+		for (size_t j = 0; j < fj.fj_chunks[i].fc_ndbufs; j++)
+			free(fj.fj_chunks[i].fc_dbufs[j]);
+		free(fj.fj_chunks[i].fc_dbufs);
+	}
+	free(done);
+	VERIFY0(pthread_cond_destroy(&fj.fj_cv));
 	VERIFY0(pthread_mutex_destroy(&fj.fj_lock));
 	free(fj.fj_chunks);
 	free(prefix);
